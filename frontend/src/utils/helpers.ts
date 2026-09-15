@@ -485,6 +485,7 @@ export const DEPOSIT_TYPE_LABELS: Record<string, string> = {
   CASH: 'Cash',
   CRYPTO: 'Crypto (USDT)',
   CARD: 'Card',
+  CDM: 'CDM (Cash Deposit Machine)',
 };
 export const depositTypeLabel = (code?: string | null) =>
   code ? (DEPOSIT_TYPE_LABELS[String(code).toUpperCase()] || code) : '';
@@ -499,16 +500,45 @@ export const depositDetailLabel = (key: string) =>
   key.replace(/([A-Z])/g, ' $1').replace(/^./, c => c.toUpperCase()).trim();
 
 // Deposit-type dropdown options for the request form (code → display label).
+// "Bank Transfer" (BANK) is no longer offered for a NEW request — the specific rails IMPS / NEFT /
+// RTGS replace it, and the server refuses it on create too. It is removed from THIS list only:
+// DEPOSIT_TYPE_LABELS above still names it, so every historical BANK deposit keeps rendering as
+// "Bank Transfer" in history, reports, exports and filters.
 export const DEPOSIT_TYPE_OPTIONS = [
   { value: 'UPI', label: 'UPI' },
-  { value: 'BANK', label: 'Bank Transfer' },
   { value: 'IMPS', label: 'IMPS' },
   { value: 'NEFT', label: 'NEFT' },
   { value: 'RTGS', label: 'RTGS' },
   { value: 'CASH', label: 'Cash' },
   { value: 'CRYPTO', label: 'Crypto (USDT)' },
   { value: 'CARD', label: 'Card' },
+  { value: 'CDM', label: 'CDM (Cash Deposit Machine)' },
 ];
+
+// ── CDM (Cash Deposit Machine) ─────────────────────────────────────────────────────────────────
+// Physical cash pushed into a machine. It shares the whole Deposit lifecycle with every other
+// type, and differs in exactly two places: an Admin assigns the receiving account (the payer walks
+// to a machine later), and it cannot be completed until an Admin has confirmed the ACTUAL bank
+// credit. Both are enforced on the server; this constant only drives what the forms ask for.
+export const CDM_TXN_TYPE = 'CDM';
+/** True for a deposit raised with Deposit Type = CDM. */
+export const isCdmDeposit = (tx: { type?: string | null; depositType?: string | null }): boolean =>
+  String(tx.type || '').toUpperCase().startsWith('DEPOSIT') &&
+  String(tx.depositType || '').toUpperCase() === CDM_TXN_TYPE;
+
+// The Admin's CDM verification checklist. Each entry is a distinct thing a HUMAN compared — the
+// system never ticks one on the Admin's behalf. Mirrors app.services.cdm.CHECKS, which is what
+// the server actually enforces; this list only decides what the form renders and in what order.
+// `bankCreditConfirmed` is the control that releases the money: a receipt can be edited, an
+// actual credit in the assigned account cannot.
+export const CDM_CHECKS = [
+  { key: 'receiptVerified', label: 'Receipt Verified' },
+  { key: 'amountMatches', label: 'Amount Matches' },
+  { key: 'accountMatches', label: 'Bank / Account Matches' },
+  { key: 'dateChecked', label: 'Date / Time Checked' },
+  { key: 'referenceChecked', label: 'CDM Reference Checked' },
+  { key: 'bankCreditConfirmed', label: 'Actual Bank Credit Confirmed' },
+] as const;
 
 // ── Transaction types temporarily withheld from the operator request forms ─────────────────────
 // Cash and Crypto are not currently offered to the Data / Deposit / Withdrawal Operators on the

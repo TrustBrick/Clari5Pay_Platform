@@ -247,6 +247,32 @@ class CompleteRequest(BaseModel):
     adminUtr: Optional[str] = None    # agent's payment UTR number
 
 
+class CdmVerification(BaseModel):
+    """The Admin's manual verification of a CDM (Cash Deposit Machine) deposit.
+
+    Every field records something a HUMAN compared. Nothing here is inferred, and submitting it
+    completes nothing: it saves what the Admin has confirmed so far, and the completion route
+    reads it as a gate. `bankCreditConfirmed` is the one that matters — a receipt can be edited,
+    an actual credit in the designated account cannot.
+    """
+    receiptVerified: bool = False
+    amountMatches: bool = False
+    accountMatches: bool = False
+    dateChecked: bool = False
+    referenceChecked: bool = False
+    bankCreditConfirmed: bool = False
+    # What the Admin read off the receipt and the bank statement, so the confirmation is
+    # auditable rather than a bare assertion.
+    cdmReference: Optional[str] = None       # the CDM machine's transaction/reference number
+    bankCreditRef: Optional[str] = None      # the bank credit reference / UTR evidencing the credit
+    depositedOn: Optional[str] = None        # deposit date/time as printed on the receipt
+    remarks: Optional[str] = None
+    # The figures the Admin verified. Checked against the request — a recorded mismatch is a hard
+    # stop, not a warning.
+    verifiedAmount: Optional[float] = None
+    verifiedAccountRef: Optional[str] = None
+
+
 class ReasonRequest(BaseModel):
     reason: Optional[str] = None
 

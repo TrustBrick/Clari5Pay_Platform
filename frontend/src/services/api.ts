@@ -354,6 +354,12 @@ export const transactionAPI = {
     const res = await api.post<Transaction>(`/api/transactions/${id}/supervisor/settle`, data);
     return res.data;
   },
+  // Record what an Admin has manually verified about a CDM deposit. Saves only — it completes
+  // nothing and credits nobody; markDone reads this record as its gate.
+  saveCdmVerification: async (id: string, data: Record<string, unknown>) => {
+    const res = await api.post<Transaction>(`/api/transactions/${id}/cdm-verification`, data);
+    return res.data;
+  },
   // Record a "<role> Viewed" audit entry when a reviewer/admin opens a request's details.
   recordView: async (id: string) => {
     try { await api.post(`/api/transactions/${id}/view`); } catch { /* best-effort audit */ }

@@ -92,6 +92,9 @@ _NEW_COLUMNS = [
     ("merchant_bank_accounts", "is_default", "BOOLEAN DEFAULT FALSE NOT NULL"),
     ("transactions", "sender_upi_id", "VARCHAR(64)"),
     ("transactions", "merchant_proofs", "TEXT"),
+    # CDM deposits: the Admin's manual verification record (checklist + CDM/bank-credit references
+    # + who confirmed the actual bank credit, and when). NULL on every non-CDM row.
+    ("transactions", "cdm_verification", "TEXT"),
     # Cancellation reason capture (merchant cancels a pending request).
     ("transactions", "cancel_reason", "TEXT"),
     ("transactions", "cancelled_by", "VARCHAR(128)"),

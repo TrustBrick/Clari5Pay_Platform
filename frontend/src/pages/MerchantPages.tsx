@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { T } from '../utils/theme';
-import { fmt, typeLabel, depositTypeLabel, depositDetailLabel, memberLabel, DEPOSIT_TYPE_OPTIONS, txnTypeOptionsFor, fileToDataUrl, downloadDataUrl, downloadText, merchantRoleLabel, reviewerRoleCode, auditActionLabel, nameWithRole, clientApproverLabel, isInternalRole, clientRemarkActor, clientAuditActor, formatDate, formatDateTime, formatIndianAmountInput, parseIndianAmount, chatTime, chatDateLabel, formatBytes, isChatImage, chatAttachmentError, readChatAttachment, openDataUrl, CHAT_ACCEPT, COUNTRY_CODES, INDIAN_STATES, isCryptoTx, isCardDeposit, formatIstParts } from '../utils/helpers';
+import { fmt, typeLabel, depositTypeLabel, depositDetailLabel, memberLabel, DEPOSIT_TYPE_OPTIONS, txnTypeOptionsFor, fileToDataUrl, downloadDataUrl, downloadText, merchantRoleLabel, reviewerRoleCode, auditActionLabel, nameWithRole, clientApproverLabel, isInternalRole, clientRemarkActor, clientAuditActor, formatDate, formatDateTime, formatIndianAmountInput, parseIndianAmount, chatTime, chatDateLabel, formatBytes, isChatImage, chatAttachmentError, readChatAttachment, openDataUrl, CHAT_ACCEPT, COUNTRY_CODES, INDIAN_STATES, isCryptoTx, isCardDeposit, formatIstParts, CDM_TXN_TYPE, isCdmDeposit } from '../utils/helpers';
 import { Card, StatCard, Btn, Input, Sel, RiskBadge, StatusChart, LoadingScreen, Modal, Badge, BankNamesDatalist, CountUp, Skeleton, ReasonModal, Pager, SearchSelect, PhoneField, enterSubmit, CopyButton } from '../components/UI';
 import { Icon } from '../components/Icon';
 import { TxnTimeline, type TlStep } from '../components/TxnTimeline';
@@ -233,6 +233,9 @@ export const MerchantSlipModal: React.FC<{
   // submit) is shared with every other deposit type unchanged — and so is what happens after the
   // reviewer approves: the Admin marks it deposited, exactly as they do for a bank deposit.
   const isCard = isCardDeposit(tx);
+  // CDM — the cash was pushed into a machine, so the reference the merchant enters is the one the
+  // machine printed on the receipt, not a bank UTR. Everything else about this step is identical.
+  const isCdm = isCdmDeposit(tx);
   // The link and the remarks trail are on the detail payload; hold the full record for them.
   const [record, setRecord] = useState<Transaction>(tx);
   useEffect(() => {
@@ -426,9 +429,17 @@ export const MerchantSlipModal: React.FC<{
 
       {canSubmitSlip ? (
         <div style={{ borderTop:`1px solid ${T.border}`,paddingTop:14 }}>
-          <p style={{ fontSize:11,fontWeight:800,color:T.textMuted,textTransform:'uppercase',letterSpacing:'0.05em',marginBottom:10 }}>Submit Your Payment Proof</p>
-          <Input label="UTR Number" value={ref} onChange={e=>setRef(e.target.value)} placeholder="Bank UTR / payment reference" required />
-          <MultiProofUpload values={proofs} onChange={setProofs} label="Upload Slip (up to 3)" required />
+          <p style={{ fontSize:11,fontWeight:800,color:T.textMuted,textTransform:'uppercase',letterSpacing:'0.05em',marginBottom:10 }}>{isCdm ? 'Upload Your CDM Receipt' : 'Submit Your Payment Proof'}</p>
+          {isCdm && (
+            <p style={{ fontSize:12,color:T.textMuted,margin:'0 0 12px',lineHeight:1.6 }}>
+              Deposit the cash into the account above, then upload the receipt the machine printed
+              (up to 3 images). The agent checks them against the actual credit in that account
+              before the deposit is completed.
+            </p>
+          )}
+          <Input label={isCdm ? 'CDM Reference Number' : 'UTR Number'} value={ref} onChange={e=>setRef(e.target.value)}
+            placeholder={isCdm ? 'The reference printed on the CDM receipt' : 'Bank UTR / payment reference'} required />
+          <MultiProofUpload values={proofs} onChange={setProofs} label={isCdm ? 'Upload CDM Receipt (up to 3)' : 'Upload Slip (up to 3)'} required />
           {/* Send To Approval — revealed only after the slip proof uploads; the merchant chooses who
               reviews this deposit, then it routes to that approver (Supervisor review). Demo only. */}
           {SEND_TO_APPROVAL_ENABLED && proofs.length > 0 && (
@@ -655,7 +666,13 @@ export const DepositForm: React.FC<{ user: User; onSubmitted?: () => void }> = (
   const isUpi = form.depositType === 'UPI';
   const isCash = form.depositType === 'CASH';
   const isCrypto = form.depositType === 'CRYPTO';
-  const isBankLike = !isCash && !isCrypto;   // UPI / BANK / IMPS / NEFT / RTGS collect a bank account
+  // CDM — physical cash pushed into a Cash Deposit Machine. There is no sending account and no
+  // rail: the payer walks to a machine, so nothing about a sender's bank account or UPI ID
+  // applies, and the receiving account is assigned by an Admin after the request is accepted.
+  // The form therefore asks for the amount and the member only; the receipt is uploaded later,
+  // once the cash has actually been deposited.
+  const isCdm = form.depositType === CDM_TXN_TYPE;
+  const isBankLike = !isCash && !isCrypto && !isCdm;   // UPI / IMPS / NEFT / RTGS / Card collect a bank account
   // "Send To Approval" appears on THIS form only for CASH/CRYPTO — the one deposit type whose proof
   // is uploaded here, so the approver is revealed once that proof uploads. UPI/bank deposits carry no
   // proof on this form: their approver is chosen later, at the Pay & Submit Proof step (MerchantSlipModal).
@@ -745,6 +762,17 @@ export const DepositForm: React.FC<{ user: User; onSubmitted?: () => void }> = (
             <Input label="Mobile Number" value={details.mobile||''} onChange={e=>setDetail('mobile',e.target.value.replace(/[^0-9+]/g,''))} placeholder="Mobile number" required/>
           </div>
           <MultiProofUpload values={proofs} onChange={setProofs} label="Proof / Image Upload" required />
+        </div>
+      )}
+      {isCdm && (
+        <div style={{ background:T.infoBg,borderRadius:12,padding:'12px 14px',margin:'4px 0 14px' }}>
+          <p style={{ fontSize:11,fontWeight:800,color:T.textMain,textTransform:'uppercase',letterSpacing:'0.05em',margin:'0 0 8px' }}>Cash Deposit Machine</p>
+          <p style={{ fontSize:12,color:T.textMuted,margin:0,lineHeight:1.6 }}>
+            Submit this request first. The agent will accept it and send you the bank account to
+            deposit into — do not deposit cash before you receive it. Once the CDM has printed your
+            receipt, open this request and upload the receipt.
+            The deposit is credited only after the agent confirms the cash reached that account.
+          </p>
         </div>
       )}
       {isCrypto && (

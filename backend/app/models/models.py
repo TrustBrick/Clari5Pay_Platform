@@ -248,6 +248,16 @@ class Transaction(Base):
     assigned_by_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     assigned_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
+    # ── CDM (Cash Deposit Machine) manual verification ────────────────────────────
+    # A CDM deposit is physical cash pushed into a machine: no rail confirms it, and an uploaded
+    # receipt proves only that a receipt exists. So the money is credited on ONE thing — an Admin
+    # confirming that the cash actually landed in the designated account — and this column is the
+    # record of that confirmation: the checklist the Admin ticked, the CDM reference and
+    # bank-credit reference they compared, and who confirmed it when. JSON, like `deposit_details`
+    # / `payout_details`, because it is a single evidence record read and written as a whole.
+    # NULL on every non-CDM row and on any CDM request not yet verified.
+    cdm_verification: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
 
     merchant_user: Mapped["User"] = relationship("User", back_populates="transactions", foreign_keys=[merchant_id])

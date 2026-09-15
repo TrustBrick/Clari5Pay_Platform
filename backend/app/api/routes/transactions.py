@@ -13,11 +13,12 @@ from app.core.deps import (
 from app.schemas.schemas import (
     DepositCreate, WithdrawalCreate, SettlementCreate,
     AccountSubmitRequest, SlipRequest, CompleteRequest, RejectRequest, ReasonRequest, RemarkRequest,
-    SettlementSupervisorComplete,
+    SettlementSupervisorComplete, CdmVerification,
 )
 from app.api.routes.system_logs import log_event, record_audit, _a as _audit_row
 from app.services.membership import lookup_member_name, resolve_member_name, normalize_member_id
 from app.services import tg_notify as tgn
+from app.services import cdm
 from app.core.cache import cached_json
 from app.core.uploads import validate_upload, IMAGE_TYPES, IMAGE_PDF_TYPES
 from app.core import storage
@@ -72,6 +73,27 @@ CARD_DEPOSIT_TYPE = "CARD"
 CARD_OPERATOR_ROLES = ("DEO", "DEPOSIT_OPERATOR")
 # Where the operator may submit payment evidence from: awaiting payment, or returned for correction.
 CARD_PAYABLE_STATUSES = (TxStatus.ACCOUNT_SUBMITTED, TxStatus.RESUBMITTED)
+
+
+# ─── Bank Transfer: retired for NEW deposit requests ──────────────────────────
+# "Bank Transfer" (deposit_type='BANK') is no longer a deposit type a request can be raised with —
+# the specific rails IMPS / NEFT / RTGS replace it. This is a CREATION rule only, enforced in
+# create_deposit alone. Every existing BANK deposit stays exactly as it is: it is still listed,
+# opened, reported, exported, reviewed and completed, because every one of those paths reads the
+# stored deposit_type rather than asking whether a new request may use it. Nothing here rewrites,
+# migrates or hides a stored row.
+#
+# Compared after removing case, spaces, underscores and hyphens, so " bank ", "Bank Transfer" and
+# "BANK_TRANSFER" cannot slip past as a differently-spelled BANK.
+RETIRED_NEW_DEPOSIT_TYPES = ("BANK", "BANKTRANSFER")
+BANK_TRANSFER_RETIRED_MSG = ("Bank Transfer is no longer available for new deposit requests. "
+                             "Select UPI, IMPS, NEFT or RTGS instead.")
+
+
+def _is_retired_new_deposit_type(deposit_type: str | None) -> bool:
+    """True when a NEW deposit request names Bank Transfer, however it is spelled."""
+    key = "".join(ch for ch in str(deposit_type or "").upper() if ch not in " _-\t")
+    return key in RETIRED_NEW_DEPOSIT_TYPES
 
 
 def _is_card_deposit(tx: Transaction) -> bool:
@@ -796,6 +818,11 @@ def _t(t: Transaction, full: bool = True) -> dict:
         "payoutMode": t.payout_mode,
         "payoutDetails": json.loads(t.payout_details) if t.payout_details else None,
         "depositDetails": json.loads(t.deposit_details) if t.deposit_details else None,
+        # CDM deposits only: the Admin's manual verification record — what has been confirmed, the
+        # references compared, and whether completion is currently allowed. None on every other
+        # deposit type, so nothing else renders or behaves differently.
+        "cdmVerification": (cdm.summary(t, cdm.parse(t.cdm_verification))
+                            if full and cdm.is_cdm(t.deposit_type) else None),
         "approvedBy": t.approved_by,
         "processedBy": t.processed_by,
         "agentCode": t.agent_code,
@@ -2458,6 +2485,11 @@ async def create_deposit(
     current_user: User = Depends(get_current_user),
 ):
     _forbid_checker_create(current_user)
+    # Bank Transfer is retired for new requests. Refused FIRST — before any member lookup, proof
+    # upload or saved-account write — so a refused request leaves nothing behind. Creation only:
+    # existing BANK deposits are never checked against this (see RETIRED_NEW_DEPOSIT_TYPES).
+    if _is_retired_new_deposit_type(data.depositType):
+        raise HTTPException(status_code=400, detail=BANK_TRANSFER_RETIRED_MSG)
     _require_amount(data.amount)
     data.memberId = normalize_member_id(data.memberId)
     # Membership lookup + capture rule (shared service): existing ID keeps its name,
@@ -2803,6 +2835,19 @@ async def account_submit(
             status_code=400,
             detail="Select an account to send",
         )
+    # A CDM deposit is physical cash walked into a machine. It must name a real managed bank
+    # account — that is the account the Admin will later check for the credit, and the whole
+    # verification hangs on it. A UPI ID cannot receive a cash deposit, and free-typed details
+    # would put the request outside Account Management's controls, so both are refused here. This
+    # is also the step that ACCEPTS the request (ACCOUNT_REQUESTED → ACCOUNT_SUBMITTED); it is
+    # Admin-only, so a merchant can never choose or change their own receiving account.
+    if cdm.is_cdm(tx.deposit_type):
+        if data.adminUpiId:
+            raise HTTPException(status_code=400,
+                                detail="A CDM deposit is paid in cash — assign a bank account, not a UPI ID.")
+        if not (data.adminRef or "").strip().upper().startswith("ACC"):
+            raise HTTPException(status_code=400,
+                                detail="Select a managed bank account for this CDM deposit.")
     if data.adminBankImage:
         # Custom image becomes the official bank details — skip the auto-generated card.
         tx.admin_bank_image = _validate_bank_image(data.adminBankImage)
@@ -2924,6 +2969,110 @@ def _settlement_needs_utr(tx: Transaction) -> bool:
     return (tx.payout_mode or "BANK").upper() != "CASH"
 
 
+async def _load_cdm_proof_columns(db: AsyncSession, tx: Transaction) -> None:
+    """Load the deferred proof columns so the CDM gate can see whether a receipt is attached.
+
+    They are deferred on the model, and async SQLAlchemy cannot lazy-load a deferred column on
+    attribute access (it raises MissingGreenlet), so they are loaded explicitly.
+    """
+    await db.refresh(tx, attribute_names=["merchant_proof", "merchant_proofs"])
+
+
+@router.post("/{tx_id}/cdm-verification")
+async def save_cdm_verification(
+    tx_id: str,
+    data: CdmVerification,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    actor: User = Depends(get_current_admin),
+):
+    """Record what an Admin has manually verified about a CDM deposit. Completes nothing.
+
+    Saving this is the Admin writing down what they compared — the receipt against the request,
+    and above all the actual bank credit against the designated account. It deliberately does NOT
+    move the status, credit the merchant, or complete the deposit: that is a separate, explicit
+    act (Mark as Done), which reads this record as its gate. Keeping the two apart is what stops
+    "the Admin looked at the receipt" from ever becoming "the merchant was paid".
+
+    Admin-only, and the actor is the authenticated user — never a synthesised identity.
+    """
+    tx = await _get_tx(tx_id, db)
+    if not cdm.is_cdm(tx.deposit_type):
+        raise HTTPException(status_code=400, detail="This applies to CDM deposits only.")
+    if tx.status in _TERMINAL_STATUSES:
+        raise HTTPException(status_code=400, detail="This request is closed — its verification can no longer be changed.")
+
+    await _load_cdm_proof_columns(db, tx)
+    previous = cdm.parse(tx.cdm_verification)
+    record = {k: bool(getattr(data, k)) for k in cdm.CHECK_KEYS}
+    for field in cdm.TEXT_FIELDS:
+        value = getattr(data, field, None)
+        record[field] = value.strip() if isinstance(value, str) else value
+    # Both are required before the deposit can be completed (see cdm.blocking_reasons). They are
+    # stored as entered-and-normalised — the amount as a number, the account trimmed — so the
+    # record carries the figures the Admin compared and not an approximation of them. A blank or
+    # whitespace-only account is stored as NULL rather than "", so "not entered" has one shape.
+    record["verifiedAmount"] = data.verifiedAmount
+    record["verifiedAccountRef"] = (data.verifiedAccountRef or "").strip() or None
+    # Who actually did this, from the authenticated session — never taken from the payload.
+    now = datetime.utcnow()
+    record["verifiedBy"] = actor.name
+    record["verifiedByUsername"] = actor.username
+    record["verifiedAt"] = now.isoformat() + "Z"
+    # When the bank credit was confirmed, stamped on the transition into confirmed and preserved
+    # afterwards — it is the moment the money became real, and re-saving the form must not move it.
+    if record[cdm.BANK_CREDIT_CHECK]:
+        record["bankCreditConfirmedAt"] = previous.get("bankCreditConfirmedAt") or (now.isoformat() + "Z")
+    tx.cdm_verification = json.dumps(record)
+    await db.flush()
+
+    # Audited as two distinct facts: the verification was updated, and — separately — the bank
+    # credit was confirmed or withdrawn, because that one is the control that releases the money.
+    ip = _client_ip(request)
+    ticked = ", ".join(cdm.CHECK_LABELS[k] for k in cdm.CHECK_KEYS if record[k]) or "nothing yet"
+    await log_event(db, "CDM_VERIFICATION_UPDATED",
+                    f"{tx.ref}: CDM verification updated by {actor.name} — confirmed: {ticked} · "
+                    f"amount {record.get('verifiedAmount') if record.get('verifiedAmount') is not None else '—'} · "
+                    f"account {record.get('verifiedAccountRef') or '—'}", actor=actor)
+    # The audit carries the FIGURES the Admin verified, not just which boxes they ticked — a
+    # reviewer reading the trail later has to be able to see what was compared against what.
+    _amount = cdm.verified_amount(record)
+    await record_audit(db, "CDM_VERIFICATION_UPDATED", actor=actor, entity_type=tx.type.value,
+                       entity_id=tx.ref, new=ticked,
+                       reason=f"Verified amount {_inr(_amount) if _amount is not None else '—'} "
+                              f"(requested {_inr(tx.amount)}) · verified account "
+                              f"{cdm.verified_account_ref(record) or '—'} (assigned {tx.admin_ref or '—'}) · "
+                              f"CDM ref {record.get('cdmReference') or '—'} · bank credit ref "
+                              f"{record.get('bankCreditRef') or '—'}", ip=ip)
+    if record[cdm.BANK_CREDIT_CHECK] != bool(previous.get(cdm.BANK_CREDIT_CHECK)):
+        confirmed = record[cdm.BANK_CREDIT_CHECK]
+        await record_audit(db, "CDM_BANK_CREDIT_CONFIRMED" if confirmed else "CDM_BANK_CREDIT_WITHDRAWN",
+                           actor=actor, entity_type=tx.type.value, entity_id=tx.ref,
+                           old=str(bool(previous.get(cdm.BANK_CREDIT_CHECK))), new=str(confirmed),
+                           reason=record.get("bankCreditRef") or None, ip=ip)
+        await log_event(db, "CDM_BANK_CREDIT_CONFIRMED" if confirmed else "CDM_BANK_CREDIT_WITHDRAWN",
+                        f"{tx.ref}: actual bank credit "
+                        f"{'confirmed' if confirmed else 'no longer confirmed'} by {actor.name}", actor=actor)
+    await _refresh_with_images(db, tx)
+    return _t(tx)
+
+
+async def _require_cdm_verified(db: AsyncSession, tx: Transaction) -> None:
+    """Refuse to complete a CDM deposit that has not been manually verified end to end.
+
+    This is the anti-fraud control. A CDM receipt is an image — it can be edited, or it can be a
+    genuine receipt for a deposit made into a different account — so the only thing that releases
+    the money is an Admin confirming the actual credit in the designated account. The rule lives
+    in app.services.cdm so the checklist the Admin sees and the gate enforced here are the same
+    rule, and the reason is returned verbatim so the operator is told what is missing.
+    """
+    reasons = cdm.blocking_reasons(tx, cdm.parse(tx.cdm_verification))
+    if reasons:
+        raise HTTPException(
+            status_code=400,
+            detail="This CDM deposit cannot be completed yet — " + " ".join(reasons))
+
+
 @router.post("/{tx_id}/done")
 async def mark_done(
     tx_id: str,
@@ -2937,6 +3086,23 @@ async def mark_done(
     tx = await _get_tx(tx_id, db)
     is_deposit = tx.type.value.startswith("DEPOSIT")
     is_settlement = tx.type.value.startswith("SETTLEMENT")
+    if is_deposit:
+        # Two Admins pressing Mark as Done at the same moment must produce ONE completion: the row
+        # is locked for the rest of this transaction, so the second caller waits, re-reads the
+        # committed status and returns it untouched instead of appending a second approval remark,
+        # re-running the credit tracking and re-notifying.
+        tx = (await db.execute(
+            select(Transaction).where(Transaction.id == tx.id).with_for_update()
+        )).scalar_one()
+        if tx.status == TxStatus.DEPOSITED:
+            await _refresh_with_images(db, tx)
+            return _t(tx)
+        # A CDM deposit is physical cash: no rail confirms it and the receipt is only an image, so
+        # completion is gated on an Admin having confirmed the ACTUAL bank credit. Every other
+        # deposit type is untouched by this.
+        if cdm.is_cdm(tx.deposit_type):
+            await _load_cdm_proof_columns(db, tx)
+            await _require_cdm_verified(db, tx)
     # Settlement final approval requires a settlement proof (image or PDF) and — for every method
     # except cash, which has no bank reference — a UTR number. The admin cannot complete a
     # settlement without them. Deposits/withdrawals keep prior behaviour.
