@@ -1,6 +1,6 @@
 import axios from 'axios';
 import { cachedRef, invalidateRef } from '../utils/refCache';
-import type { Account, AccountBalance, AccountUsers, ActiveUsersData, AdminUpi, Agent, AgentAccount, AgentAssignmentCurrent, AgentAssignmentResult, AgentAuditRow, AgentAssignmentHistoryRow, AgentDashboard, AgentTxRow, AssignableMerchant, AuditLogEntry, BalanceSummary, BlogAnalytics, BlogCategory, BlogPost, BlogStats, GlobalStatusCounts, GlobalSummary, MerchantAnalyticsRow, LoginRequest, LoginResponse, MerchantBalance, MerchantStats, MerchantBankAccount, Notification, NewsPost, OtpChallenge, ReportData, ReportRow, RiskOverview, RiskProfile, RiskMemberBanks, Complaint, ComplaintList, SupportMembersData, SupportMemberRow, SupportTeamAvailability, SupportConversationRow, SupportMessage, SystemLogEntry, Transaction, User } from '../types';
+import type { Account, AccountBalance, AccountDetailsImage, AccountUsers, ActiveUsersData, AdminUpi, Agent, AgentAccount, AgentAssignmentCurrent, AgentAssignmentResult, AgentAuditRow, AgentAssignmentHistoryRow, AgentDashboard, AgentTxRow, AssignableMerchant, AuditLogEntry, BalanceSummary, BlogAnalytics, BlogCategory, BlogPost, BlogStats, GlobalStatusCounts, GlobalSummary, MerchantAnalyticsRow, LoginRequest, LoginResponse, MerchantBalance, MerchantStats, MerchantBankAccount, Notification, NewsPost, OtpChallenge, ReportData, ReportRow, RiskOverview, RiskProfile, RiskMemberBanks, Complaint, ComplaintList, SupportMembersData, SupportMemberRow, SupportTeamAvailability, SupportConversationRow, SupportMessage, SystemLogEntry, Transaction, User } from '../types';
 
 // Empty string is a valid value meaning "same origin" (production behind nginx),
 // so use ?? — only fall back to the dev default when the var is truly unset.
@@ -509,6 +509,22 @@ export const accountAPI = {
   },
   toggle: async (ref: string, reason: string) => {
     const res = await api.patch<Account>(`/api/accounts/${ref}/toggle`, { reason });
+    return res.data;
+  },
+  // ── Account Details Image (Account Management, Admin-only) ──
+  // Uploaded ONCE per receiving account. Upload and replace are the same call. The server
+  // validates type, size and actual content, and these three routes are the only way it is
+  // managed. Admin-only: there is no merchant-facing equivalent.
+  accountDetailsImage: async (ref: string) => {
+    const res = await api.get<AccountDetailsImage>(`/api/accounts/${ref}/account-details-image`);
+    return res.data;
+  },
+  setAccountDetailsImage: async (ref: string, image: string) => {
+    const res = await api.put<AccountDetailsImage>(`/api/accounts/${ref}/account-details-image`, { image });
+    return res.data;
+  },
+  removeAccountDetailsImage: async (ref: string) => {
+    const res = await api.delete<AccountDetailsImage>(`/api/accounts/${ref}/account-details-image`);
     return res.data;
   },
 };

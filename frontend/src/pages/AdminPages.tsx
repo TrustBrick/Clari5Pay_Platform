@@ -1,6 +1,6 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { T } from '../utils/theme';
-import { fmt, typeLabel, depositTypeLabel, depositDetailLabel, memberLabel, fileToDataUrl, COUNTRY_CODES, formatDateTime, formatDateTimeIST, merchantRoleLabel, reviewerRoleCode, nameWithRole, rolesForProfile, ROLE_TYPE_OPTIONS, downloadDataUrl, downloadText, passwordPolicyError, PASSWORD_POLICY_TEXT, formatIndianAmountInput, parseIndianAmount, formatIstParts, formatDateTimeExport, isCdmDeposit, CDM_CHECKS } from '../utils/helpers';
+import { fmt, typeLabel, depositTypeLabel, depositDetailLabel, memberLabel, fileToDataUrl, openDataUrl, formatBytes, COUNTRY_CODES, formatDateTime, formatDateTimeIST, merchantRoleLabel, reviewerRoleCode, nameWithRole, rolesForProfile, ROLE_TYPE_OPTIONS, downloadDataUrl, downloadText, passwordPolicyError, PASSWORD_POLICY_TEXT, formatIndianAmountInput, parseIndianAmount, formatIstParts, formatDateTimeExport, isCdmDeposit, CDM_CHECKS } from '../utils/helpers';
 import { accountToPng } from '../utils/image';
 import { Card, StatCard, Btn, Input, Sel, RiskBadge, Badge, MiniBar, StatusChart, LoadingScreen, ReasonModal, Modal, BankNamesDatalist, Pager } from '../components/UI';
 import { Icon, isIconName } from '../components/Icon';
@@ -21,7 +21,7 @@ import { transactionAPI, userAPI, accountAPI, adminUpiAPI, systemLogAPI, auditLo
 import type { TxQuery, TxPagedQuery, WhatsappSettings, WhatsappStats, TelegramStatus } from '../services/api';
 import type { SystemLogEntry, AuditLogEntry, NewsPost, GlobalStatusCounts, MerchantAnalyticsRow } from '../types';
 import { useToast } from '../context/ToastContext';
-import type { Transaction, User, Account, AccountBalance, AccountUsers, AccountUser, MerchantBalance, MerchantStats, GlobalSummary, AdminUpi, ActiveUsersData, ReportRow } from '../types';
+import type { Transaction, User, Account, AccountBalance, AccountDetailsImage, AccountUsers, AccountUser, MerchantBalance, MerchantStats, GlobalSummary, AdminUpi, ActiveUsersData, ReportRow } from '../types';
 
 // Actual tx.type is always one of the *_REQUEST values, so only these match the exact-type filter.
 const REQUEST_TYPES = ['DEPOSIT_REQUEST', 'WITHDRAWAL_REQUEST', 'SETTLEMENT_REQUEST'];
@@ -1563,6 +1563,63 @@ export const AdminAccountsPage: React.FC = () => {
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [search, setSearch] = useState('');
   const [detail, setDetail] = useState<Account | null>(null);
+
+  // ── Account Details Image, inside the Account Details popup ──
+  // Uploaded ONCE per account and managed ONLY here. It is configuration, not money and not
+  // eligibility: no balance, limit, status or allocation rule reads it, and nothing about the
+  // deposit or withdrawal workflow changes because an account has one.
+  // The server re-validates type, size and actual content; the checks here only save a round-trip.
+  const canManageImage = user?.role === 'ADMIN' || user?.role === 'SUPER_ADMIN';
+  const [detImg, setDetImg] = useState<AccountDetailsImage | null>(null);
+  const [detImgLoading, setDetImgLoading] = useState(false);
+  const [detImgBusy, setDetImgBusy] = useState(false);
+  const [confirmRemoveImg, setConfirmRemoveImg] = useState(false);
+  const detImgInput = useRef<HTMLInputElement>(null);
+  const detailRef = detail?.referenceNumber;
+  useEffect(() => {
+    setDetImg(null); setConfirmRemoveImg(false);
+    if (!detailRef) return;
+    let alive = true;
+    setDetImgLoading(true);
+    accountAPI.accountDetailsImage(detailRef)
+      .then(r => { if (alive) setDetImg(r); })
+      .catch(() => { if (alive) showToast('Failed to load the account details image', 'error'); })
+      .finally(() => { if (alive) setDetImgLoading(false); });
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [detailRef]);
+  const DET_IMG_TYPES = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
+  const DET_IMG_MAX = 5 * 1024 * 1024;
+  const onDetImgFile = async (ev: React.ChangeEvent<HTMLInputElement>) => {
+    const file = ev.target.files?.[0];
+    ev.target.value = '';
+    if (!file || !detail) return;
+    if (!DET_IMG_TYPES.includes((file.type || '').toLowerCase())) { showToast('Unsupported file type. Allowed: JPG, JPEG, PNG, WEBP.', 'error'); return; }
+    if (file.size > DET_IMG_MAX) { showToast('The image must be 5 MB or smaller.', 'error'); return; }
+    const replacing = !!detImg?.hasImage;
+    setDetImgBusy(true);
+    try {
+      const saved = await accountAPI.setAccountDetailsImage(detail.referenceNumber, await fileToDataUrl(file));
+      setDetImg(saved);
+      reload();                  // the list's Account Details Image column reads the same fact
+      showToast(replacing ? 'Account details image replaced' : 'Account details image uploaded');
+    } catch (err: any) {
+      showToast(err?.response?.data?.detail || 'Failed to upload the account details image', 'error');
+    } finally { setDetImgBusy(false); }
+  };
+  const removeDetImg = async () => {
+    if (!detail) return;
+    setDetImgBusy(true);
+    try {
+      setDetImg(await accountAPI.removeAccountDetailsImage(detail.referenceNumber));
+      setConfirmRemoveImg(false);
+      reload();
+      showToast('Account details image removed');
+    } catch (err: any) {
+      showToast(err?.response?.data?.detail || 'Failed to remove the account details image', 'error');
+    } finally { setDetImgBusy(false); }
+  };
+
   // Per-account bank statement (reuses the shared Agent Ledger renderer).
   const [stmtAcc, setStmtAcc] = useState<Account | null>(null);
   const [stmtRows, setStmtRows] = useState<ReportRow[]>([]);
@@ -1676,13 +1733,13 @@ export const AdminAccountsPage: React.FC = () => {
           <table style={{ width:'100%',borderCollapse:'collapse',fontSize:12 }}>
             <thead>
               <tr style={{ background:T.canvas }}>
-                {['Account Name','Account Number','IFSC Code','Branch','Highest Credit','Highest Debit','Deposits Received','Available','Users','Status','Details'].map(h=>(
+                {['Account Name','Account Number','IFSC Code','Branch','Highest Credit','Highest Debit','Deposits Received','Available','Users','Account Details Image','Status','Details'].map(h=>(
                   <th key={h} style={{ padding:'10px 14px',textAlign:'left',fontSize:10,fontWeight:800,color:T.textMuted,textTransform:'uppercase',letterSpacing:'0.06em',borderBottom:`2px solid ${T.border}` }}>{h}</th>
                 ))}
               </tr>
             </thead>
             <tbody>
-              {filtered.length === 0 && <tr><td colSpan={11} style={{ padding:32,textAlign:'center',color:T.textMuted }}>No accounts found</td></tr>}
+              {filtered.length === 0 && <tr><td colSpan={12} style={{ padding:32,textAlign:'center',color:T.textMuted }}>No accounts found</td></tr>}
               {filtered.map((a,i)=>{ const bal = balMap[a.referenceNumber]; return (
                 <tr key={a.id} style={{ background:i%2===0?T.surface:'#f8faff' }}>
                   <td style={{ padding:'11px 14px' }}>
@@ -1703,6 +1760,13 @@ export const AdminAccountsPage: React.FC = () => {
                   </td>
                   <td style={{ padding:'11px 14px' }}>
                     <Btn size="sm" variant={a.status==='ACTIVE'?'success':'danger'} onClick={()=>setToggleAcc(a)}>{a.status==='ACTIVE'?'● ACTIVE':'○ INACTIVE'}</Btn>
+                  </td>
+                  {/* Informational only — whether this account has an Account Details Image
+                      uploaded. It changes nothing about the account or how it is used. */}
+                  <td style={{ padding:'11px 14px' }}>
+                    {a.hasAccountDetailsImage
+                      ? <span style={{ padding:'2px 8px',borderRadius:12,fontSize:11,fontWeight:700,background:T.successBg,color:T.success }}>Uploaded</span>
+                      : <span style={{ color:T.textLight }}>—</span>}
                   </td>
                   <td style={{ padding:'11px 14px' }}><Btn size="sm" variant="ghost" onClick={()=>setDetail(a)}>View</Btn></td>
                 </tr>
@@ -1922,6 +1986,65 @@ export const AdminAccountsPage: React.FC = () => {
               </span>
             </div>
           ))}
+          {/* ── Account Details Image ─────────────────────────────────
+              Uploaded ONCE against this account, and this is the only place it is managed.
+              Configuration only: it is not an allocation rule and not a balance, and uploading or
+              removing it leaves every other field of the account exactly as it was. */}
+          <div style={{ marginTop:18,paddingTop:14,borderTop:`1px solid ${T.border}` }}>
+            <div style={{ display:'flex',justifyContent:'space-between',alignItems:'center',gap:10,marginBottom:10,flexWrap:'wrap' }}>
+              <p style={{ fontSize:11,fontWeight:800,color:T.textMuted,textTransform:'uppercase',letterSpacing:'0.05em',margin:0 }}>Account Details Image</p>
+              {canManageImage && (
+                <div style={{ display:'flex',gap:6,flexWrap:'wrap' }}>
+                  <input ref={detImgInput} type="file" accept="image/jpeg,image/jpg,image/png,image/webp,.jpg,.jpeg,.png,.webp" onChange={onDetImgFile} style={{ display:'none' }} />
+                  <Btn size="sm" variant="secondary" disabled={detImgBusy || detImgLoading} onClick={()=>detImgInput.current?.click()}>
+                    <Icon name="upload" size={13} /> {detImg?.hasImage ? 'Replace Image' : 'Upload Image'}
+                  </Btn>
+                  {detImg?.hasImage && !confirmRemoveImg && (
+                    <Btn size="sm" variant="ghost" disabled={detImgBusy} onClick={()=>setConfirmRemoveImg(true)}>Remove</Btn>
+                  )}
+                </div>
+              )}
+            </div>
+            {detImgLoading ? (
+              <p style={{ fontSize:12,color:T.textMuted,margin:0 }}>Loading…</p>
+            ) : detImg?.hasImage ? (
+              <>
+                {detImg.image
+                  ? <div role="button" tabIndex={0} title="Click to view larger" style={{ cursor:'zoom-in' }}
+                      onClick={()=>openDataUrl(detImg.image!)}
+                      onKeyDown={ev=>{ if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); openDataUrl(detImg.image!); } }}>
+                      <ReceiptImage src={detImg.image} alt="Account Details Image" />
+                    </div>
+                  : <p style={{ fontSize:12,color:T.danger,margin:0 }}>An image is uploaded but could not be loaded right now.</p>}
+                <div style={{ display:'flex',justifyContent:'space-between',alignItems:'center',gap:8,flexWrap:'wrap',marginTop:6 }}>
+                  <span style={{ fontSize:11,color:T.textMuted }}>
+                    {[detImg.uploadedBy && `Uploaded by ${detImg.uploadedBy}`, detImg.uploadedAt && formatDateTime(detImg.uploadedAt), detImg.sizeBytes != null && formatBytes(detImg.sizeBytes)].filter(Boolean).join(' · ')}
+                  </span>
+                  {detImg.image && (
+                    <div style={{ display:'flex',gap:6 }}>
+                      <Btn size="sm" variant="ghost" onClick={()=>openDataUrl(detImg.image!)}><Icon name="view" size={13} /> View</Btn>
+                      <Btn size="sm" variant="ghost" onClick={()=>downloadDataUrl(detImg.image!, `account-details-${detail.referenceNumber}.${(detImg.contentType || '').includes('png') ? 'png' : (detImg.contentType || '').includes('webp') ? 'webp' : 'jpg'}`)}><Icon name="download" size={13} /> Download</Btn>
+                    </div>
+                  )}
+                </div>
+                {confirmRemoveImg && (
+                  <div style={{ marginTop:10,background:T.dangerBg,borderRadius:10,padding:'10px 12px',display:'flex',justifyContent:'space-between',alignItems:'center',gap:10,flexWrap:'wrap' }}>
+                    <span style={{ fontSize:12,color:T.textMain }}>Remove this image? The account itself is unchanged and stays exactly as usable as it is now.</span>
+                    <div style={{ display:'flex',gap:6 }}>
+                      <Btn size="sm" variant="danger" disabled={detImgBusy} onClick={removeDetImg}>{detImgBusy ? 'Removing…' : 'Remove Image'}</Btn>
+                      <Btn size="sm" variant="ghost" disabled={detImgBusy} onClick={()=>setConfirmRemoveImg(false)}>Cancel</Btn>
+                    </div>
+                  </div>
+                )}
+              </>
+            ) : (
+              <p style={{ fontSize:12,color:T.textMuted,margin:0 }}>
+                Account details image is not configured for this account.
+              </p>
+            )}
+            <p style={{ fontSize:11,color:T.textMuted,margin:'8px 0 0' }}>Upload the account details image that will be shown to the merchant when this account is assigned to a deposit. JPG, JPEG, PNG or WEBP · up to 5 MB.</p>
+          </div>
+
           <div style={{ display:'flex',gap:10,marginTop:16 }}>
             <Btn onClick={()=>openStatement(detail)}><Icon name="ledger" size={14} /> View Statement</Btn>
             <Btn variant="secondary" onClick={()=>setDetail(null)}>Close</Btn>

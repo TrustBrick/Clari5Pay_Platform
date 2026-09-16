@@ -231,7 +231,22 @@ export interface Account {
   createdTime: string;
   lastMaintenanceDate?: string | null;
   lastMaintenanceTime?: string | null;
+  // Whether an Account Details Image is uploaded on this account. Present on the list / get
+  // payloads only (the edit routes omit it) — so treat undefined as "unknown", not as "no image".
+  hasAccountDetailsImage?: boolean;
   merchantName: string;
+}
+
+/** The Account Details Image an Admin uploads once against a receiving account.
+ *  Account Management only — it is not part of any transaction or merchant payload. */
+export interface AccountDetailsImage {
+  referenceNumber: string;
+  hasImage: boolean;
+  image: string | null;          // data URL, or a short-lived presigned URL under object storage
+  contentType: string | null;
+  sizeBytes: number | null;
+  uploadedAt: string | null;
+  uploadedBy: string | null;
 }
 
 export interface AccountMerchantBalance {

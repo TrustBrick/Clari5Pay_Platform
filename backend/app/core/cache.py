@@ -61,6 +61,23 @@ async def cache_get(key: str):
     return None
 
 
+async def cache_delete(*keys: str) -> None:
+    """Drop cached entries so the next read recomputes.
+
+    The account list is cached for a few seconds; without this, configuring an account's Account
+    Details Image would leave the list's column reporting the pre-change state for the rest of the
+    TTL. Fail-open like the rest of this module: if Redis is unreachable the entry simply expires
+    on its own.
+    """
+    if not keys:
+        return
+    try:
+        c = await _client()
+        await c.delete(*keys)
+    except Exception as e:
+        log.warning("[cache] delete failed for %s: %s", keys, e)
+
+
 async def cache_set(key: str, value, ttl: int) -> None:
     """Cache ``value`` (JSON-encoded) under ``key`` for ``ttl`` seconds. Fail-open on any error."""
     try:

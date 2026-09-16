@@ -316,6 +316,41 @@ class AccountTransaction(Base):
     transaction_time: Mapped[str] = mapped_column(String(16), nullable=False)
 
 
+class AccountDetailsImage(Base):
+    """The Account Details Image an Admin uploads ONCE against a managed receiving account.
+
+    Admin -> Account Management -> Bank Account -> Account Details Image. One row per account:
+    uploading again REPLACES that account's image rather than adding a second one, and the row is
+    keyed by the account's own reference so an image can only ever belong to one exact account.
+
+    Deliberately its OWN table rather than a column on ``account_master``: nothing that reads,
+    ranks or locks ``account_master`` should acquire a new column because of an image, so no
+    existing query changes. Created by ``Base.metadata.create_all`` at startup like every other
+    table in this project (there is no Alembic) — it adds a table and ALTERs nothing.
+
+    ``image`` holds what every other upload column holds: a ``storage://<key>`` reference when
+    object storage is enabled, otherwise the validated data URL (see app.core.storage).
+
+    The physical table name is ``account_payment_image``. That is deliberate and is NOT a leftover
+    label: the demo environment already stores live rows and S3 objects under that name, and
+    keeping the two environments schema-identical is worth more than the spelling of an internal
+    identifier no user ever sees. Everything user-facing says "Account Details Image".
+    """
+    __tablename__ = "account_payment_image"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    account_ref: Mapped[str] = mapped_column(
+        String(40), ForeignKey("account_master.reference_number"), unique=True, index=True,
+        nullable=False,
+    )
+    image: Mapped[str] = mapped_column(Text, nullable=False)
+    content_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    uploaded_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+    uploaded_by: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+
+
 class AdminUpi(Base):
     """A UPI ID managed by Admins for receiving merchant deposits — the UPI counterpart of
     AccountMaster (bank accounts). Kept separate so the agent can pick a saved UPI instead of

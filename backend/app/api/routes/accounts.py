@@ -7,8 +7,9 @@ from sqlalchemy import select
 from app.db.session import get_db
 from app.models.models import AccountMaster, AccountTransaction, AdminUpi, Transaction, TxStatus, User, UserRole
 from app.core.deps import get_current_admin
-from app.core.cache import cache_get, cache_set
-from app.schemas.schemas import AccountCreate, ReasonRequest
+from app.services import account_details_image as detimg
+from app.core.cache import cache_delete, cache_get, cache_set
+from app.schemas.schemas import AccountCreate, AccountDetailsImageUpload, ReasonRequest
 from app.api.routes.system_logs import log_event, record_audit
 from app.api.routes.transactions import compute_balance, _COMPLETED_STATUSES, _kind, _completed, _member_label
 
@@ -406,8 +407,9 @@ async def account_users(
     }
 
 
-def _a(a: AccountMaster, merchant_name: str | None = None) -> dict:
-    return {
+def _a(a: AccountMaster, merchant_name: str | None = None,
+       has_account_details_image: bool | None = None) -> dict:
+    out = {
         "id": a.id,
         "referenceNumber": a.reference_number,
         "accountName": a.account_name,
@@ -425,6 +427,12 @@ def _a(a: AccountMaster, merchant_name: str | None = None) -> dict:
         "highestDebit": round(a.highest_debit or 0.0, 2),
         "merchantName": merchant_name or a.account_name,
     }
+    # Whether an Admin has uploaded this account's Account Details Image. Only the list/get routes
+    # know it (they query it), so it is present only where it is true to the database — the edit
+    # routes that return an account omit it rather than report a guessed False.
+    if has_account_details_image is not None:
+        out["hasAccountDetailsImage"] = has_account_details_image
+    return out
 
 
 async def _merchant_name_map(db: AsyncSession) -> dict[str, str]:
@@ -459,7 +467,9 @@ async def list_accounts(
     else:
         accounts = (await db.execute(select(AccountMaster).order_by(AccountMaster.id.desc()))).scalars().all()
         name_map = await _merchant_name_map(db)
-        out = [_a(a, name_map.get(a.reference_number)) for a in accounts]
+        with_image = await detimg.refs_with_image(db)
+        out = [_a(a, name_map.get(a.reference_number), a.reference_number in with_image)
+               for a in accounts]
         # Cached ~5s: the base account list (global) is the heavy part; the q-filter runs on the
         # cached result so any search term benefits. Read-only.
         await cache_set("c:accounts:list", out, 5)
@@ -506,7 +516,8 @@ async def get_account(
     if not a:
         raise HTTPException(status_code=404, detail="Account not found")
     name_map = await _merchant_name_map(db)
-    return _a(a, name_map.get(a.reference_number))
+    return _a(a, name_map.get(a.reference_number),
+              (await detimg.get(db, a.reference_number)) is not None)
 
 
 @router.post("")
@@ -612,3 +623,98 @@ async def toggle_account(
     await db.refresh(acc)
     name_map = await _merchant_name_map(db)
     return _a(acc, name_map.get(acc.reference_number))
+
+
+# ═══ Account Details Image ═══════════════════════════════════════════════════════
+# The image an Admin uploads ONCE per receiving account, in Account Management. Upload, view,
+# replace, remove — and nothing else: no transaction reads it, no merchant-facing payload carries
+# it, and configuring one changes nothing about how a deposit behaves today.
+#
+# Configuration, not money: no balance, limit or account field is read or written by any of these.
+# All three sit behind the module's existing gate, ``get_current_admin`` — merchants have no route
+# to an account image at all, and an image is always addressed by its own account's reference.
+
+
+async def _account_or_404(db: AsyncSession, reference_number: str) -> AccountMaster:
+    acc = (await db.execute(
+        select(AccountMaster).where(AccountMaster.reference_number == reference_number)
+    )).scalar_one_or_none()
+    if not acc:
+        raise HTTPException(status_code=404, detail="Account not found")
+    return acc
+
+
+@router.get("/{reference_number}/account-details-image")
+async def get_account_details_image(
+    reference_number: str,
+    db: AsyncSession = Depends(get_db),
+    _: User = Depends(get_current_admin),
+):
+    """The account's uploaded Account Details Image (Admin-only), or ``hasImage: false``."""
+    acc = await _account_or_404(db, reference_number)
+    return detimg.serialize(await detimg.get(db, acc.reference_number), acc.reference_number)
+
+
+@router.put("/{reference_number}/account-details-image")
+async def put_account_details_image(
+    reference_number: str,
+    data: AccountDetailsImageUpload,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    actor: User = Depends(get_current_admin),
+):
+    """Upload or REPLACE the account's Account Details Image (Admin-only).
+
+    One image per account: a replacement overwrites that account's image rather than adding a
+    second one. Validation runs before anything is stored, so a rejected upload leaves an existing
+    image untouched.
+    """
+    acc = await _account_or_404(db, reference_number)
+    row, previous = await detimg.put(db, acc.reference_number, data.image, uploaded_by=actor.name)
+    action = "ACCOUNT_DETAILS_IMAGE_REPLACED" if previous else "ACCOUNT_DETAILS_IMAGE_UPLOADED"
+    verb = "replaced" if previous else "uploaded"
+    ip = request.client.host if request and request.client else None
+    await log_event(
+        db, action,
+        f"{acc.reference_number} ({acc.account_name}) account details image {verb} by {actor.name}",
+        actor=actor,
+    )
+    await record_audit(
+        db, action, actor=actor, entity_type="account", entity_id=acc.reference_number,
+        old=(f"sha256 {previous[:12]}" if previous else "No image"),
+        new=f"sha256 {row.sha256[:12]} · {row.content_type} · {row.size_bytes} bytes",
+        reason=acc.account_name, ip=ip,
+    )
+    await cache_delete("c:accounts:list")
+    return detimg.serialize(row, acc.reference_number)
+
+
+@router.delete("/{reference_number}/account-details-image")
+async def delete_account_details_image(
+    reference_number: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    actor: User = Depends(get_current_admin),
+):
+    """Remove the account's Account Details Image (Admin-only).
+
+    The account is otherwise untouched — its status, limits, bank details and every other field are
+    exactly as they were.
+    """
+    acc = await _account_or_404(db, reference_number)
+    removed = await detimg.remove(db, acc.reference_number)
+    if removed is None:
+        return detimg.serialize(None, acc.reference_number)     # nothing there — nothing to audit
+    ip = request.client.host if request and request.client else None
+    await log_event(
+        db, "ACCOUNT_DETAILS_IMAGE_REMOVED",
+        f"{acc.reference_number} ({acc.account_name}) account details image removed by {actor.name}",
+        actor=actor,
+    )
+    await record_audit(
+        db, "ACCOUNT_DETAILS_IMAGE_REMOVED", actor=actor, entity_type="account",
+        entity_id=acc.reference_number, old=f"sha256 {removed[:12]}", new="No image",
+        reason=acc.account_name, ip=ip,
+    )
+    await cache_delete("c:accounts:list")
+    return detimg.serialize(None, acc.reference_number)

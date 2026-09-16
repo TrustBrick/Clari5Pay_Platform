@@ -316,6 +316,15 @@ class AdminUpiLink(BaseModel):
 
 
 # ─── Account Schemas ──────────────────────────────────────────────────────────
+class AccountDetailsImageUpload(BaseModel):
+    """Admin upload (or replacement) of one account's Account Details Image.
+
+    ``image`` is a base64 data URL — JPG, JPEG, PNG or WEBP, 5 MB at most, and its bytes must be
+    the image type it claims to be (app.core.uploads.validate_image_content).
+    """
+    image: str
+
+
 class AccountCreate(BaseModel):
     reference_number: Optional[str] = None
     account_name: str
