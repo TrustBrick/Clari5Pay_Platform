@@ -102,7 +102,17 @@ export type TxType =
  *  account. `canComplete` is the server's own answer, and `blockingReasons` says what is still
  *  missing; the UI shows them rather than re-deriving the rule. */
 export interface CdmVerification {
-  checks: {
+  // What the Admin records, and what the server requires before a CDM deposit can be completed.
+  atmId?: string | null;              // the ATM / machine ID printed on the receipt
+  bankCreditRef?: string | null;      // the bank credit reference / UTR evidencing the credit
+  // Whether the merchant has uploaded the CDM receipt. The two values above are read off that
+  // receipt and off a bank credit that cannot exist before it, so they are not asked for until
+  // this is true — the server decides the moment, not the screen.
+  receiptUploaded?: boolean;
+  bankCreditConfirmed?: boolean;      // derived from bankCreditRef, not asserted separately
+  // ── Historical only. Written by the previous six-box regime, still returned so an old record
+  //    keeps showing everything it recorded. Nothing writes these and nothing requires them. ──
+  checks?: {
     receiptVerified: boolean;
     amountMatches: boolean;
     accountMatches: boolean;
@@ -111,7 +121,6 @@ export interface CdmVerification {
     bankCreditConfirmed: boolean;
   };
   cdmReference?: string | null;
-  bankCreditRef?: string | null;
   depositedOn?: string | null;
   remarks?: string | null;
   verifiedAmount?: number | null;
@@ -145,6 +154,15 @@ export interface Transaction {
   merchantProof?: string | null;
   merchantProofs?: string[] | null;
   merchantRef?: string | null;
+  // CDM deposits: the two values the merchant read off the machine's receipt when they uploaded
+  // it. Two separate lines of the same slip — the ATM ID names the machine, the TXN NO is what it
+  // printed for this deposit. Null on every other type.
+  cdmAtmId?: string | null;
+  cdmTxnNo?: string | null;
+  /** The Account Details Image of the account THIS deposit was routed to, resolved by the server
+   *  from the deposit's own account. Present on the detail payload for CDM deposits only; null
+   *  for every other type, which still receives its account details the way it always has. */
+  accountDetailsImage?: DepositAccountImage | null;
   adminProof?: string | null;
   // CDM deposits only — the Admin's manual verification record, and whether the server will
   // currently allow completion (with the reasons if not). Null on every other deposit type.
@@ -234,6 +252,16 @@ export interface Account {
   // Whether an Account Details Image is uploaded on this account. Present on the list / get
   // payloads only (the edit routes omit it) — so treat undefined as "unknown", not as "no image".
   hasAccountDetailsImage?: boolean;
+  // Whether a CDM Account Details Image is configured. A separate answer from the one above: an
+  // account can carry one, the other, both or neither.
+  hasCdmAccountDetailsImage?: boolean;
+  // The account's HARD DAILY limit for CDM deposits. 0 = unconfigured = no CDM capacity, the same
+  // convention Highest Credit and Highest Debit use. Never derived from either of them.
+  cdmDailyLimit?: number;
+  // Production's recorded high-water marks: the largest credit and debit this account has seen.
+  // Returned by _a() all along; declared here because the View popup now displays them.
+  highestCredit?: number;
+  highestDebit?: number;
   merchantName: string;
 }
 
@@ -241,12 +269,29 @@ export interface Account {
  *  Account Management only — it is not part of any transaction or merchant payload. */
 export interface AccountDetailsImage {
   referenceNumber: string;
+  /** Which of the account's two images this is: 'ACCOUNT' (normal) or 'CDM'. They are configured,
+   *  stored, replaced and removed independently, and neither is ever shown for the other. */
+  kind?: string;
   hasImage: boolean;
   image: string | null;          // data URL, or a short-lived presigned URL under object storage
   contentType: string | null;
   sizeBytes: number | null;
   uploadedAt: string | null;
   uploadedBy: string | null;
+}
+
+/** The Account Details Image of the account a deposit was routed to, on its detail payload.
+ *  When `hasImage` is false the merchant receives NO account details at all — `message` is the
+ *  server's own wording for that state, and nothing is rebuilt from the account record. */
+export interface DepositAccountImage {
+  accountRef: string;
+  /** Which image this deposit receives, decided by its type: a CDM deposit gets the account's CDM
+   *  image, everything else the normal one. There is no fallback between them. */
+  kind?: string;
+  hasImage: boolean;             // false → the account simply has none of THIS kind uploaded
+  image: string | null;
+  contentType: string | null;
+  message?: string | null;       // the not-configured wording; set only when hasImage is false
 }
 
 export interface AccountMerchantBalance {
@@ -274,6 +319,14 @@ export interface AccountBalance {
   lowestDeposit?: number;
   highestCredit?: number;   // recorded high-water mark (stored, auto-updated on deposit approval)
   highestDebit?: number;    // recorded high-water mark (stored, auto-updated on a completed debit)
+  // The account's CDM ceiling and where today stands against it. Independent of the credit
+  // figures in both directions: only CDM deposits consume it, and consuming it never touches
+  // Highest Credit. `cdmLimitConfigured` distinguishes "nothing left today" from "no limit
+  // ever granted", because the fix for each is a different action.
+  cdmDailyLimit?: number;
+  cdmUsedToday?: number;
+  cdmRemainingToday?: number;
+  cdmLimitConfigured?: boolean;
   totalFees?: number;
   withdrawals?: number;
   settlements?: number;

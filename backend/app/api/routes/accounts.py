@@ -8,8 +8,10 @@ from app.db.session import get_db
 from app.models.models import AccountMaster, AccountTransaction, AdminUpi, Transaction, TxStatus, User, UserRole
 from app.core.deps import get_current_admin
 from app.services import account_details_image as detimg
+from app.services import cdm_capacity
 from app.core.cache import cache_delete, cache_get, cache_set
-from app.schemas.schemas import AccountCreate, AccountDetailsImageUpload, ReasonRequest
+from app.schemas.schemas import (AccountCreate, AccountCdmLimitUpdate,
+                                 AccountDetailsImageUpload, ReasonRequest)
 from app.api.routes.system_logs import log_event, record_audit
 from app.api.routes.transactions import compute_balance, _COMPLETED_STATUSES, _kind, _completed, _member_label
 
@@ -113,6 +115,9 @@ async def account_balances(
     accounts = (await db.execute(select(AccountMaster).order_by(AccountMaster.id.desc()))).scalars().all()
     merchants = (await db.execute(select(User).where(User.role == UserRole.MERCHANT))).scalars().all()
     txns = (await db.execute(select(Transaction))).scalars().all()
+    # CDM consumed TODAY per account (IST). Its own ceiling, separate from highestCredit.
+    cdm_used_today = await cdm_capacity.used_today(
+        db, [a.reference_number for a in accounts])
 
     rep_by_name: dict[str, User] = {}        # one representative merchant user per business name
     for m in merchants:
@@ -209,6 +214,14 @@ async def account_balances(
             # highestCredit on deposit approval, highestDebit on a completed withdrawal/settlement.
             "highestCredit": round(a.highest_credit or 0.0, 2),
             "highestDebit": round(a.highest_debit or 0.0, 2),
+            # The CDM daily ceiling and what is left of it today. Never derived from highestCredit
+            # and reaching it never touches it. 0 limit = UNCONFIGURED, i.e. no CDM capacity at
+            # all, which `cdmLimitConfigured` states outright so the UI need not infer it.
+            "cdmDailyLimit": round(getattr(a, "cdm_daily_limit", 0.0) or 0.0, 2),
+            "cdmUsedToday": round(cdm_used_today.get(ref, 0.0), 2),
+            "cdmRemainingToday": round(cdm_capacity.remaining(
+                getattr(a, "cdm_daily_limit", 0.0), cdm_used_today.get(ref, 0.0)), 2),
+            "cdmLimitConfigured": float(getattr(a, "cdm_daily_limit", 0.0) or 0.0) > 0,
             "withdrawals": round(wd, 2),
             "settlements": round(st, 2),
             "available": round(total_d - wd - st, 2),   # deposits − withdrawals − settlements
@@ -408,7 +421,8 @@ async def account_users(
 
 
 def _a(a: AccountMaster, merchant_name: str | None = None,
-       has_account_details_image: bool | None = None) -> dict:
+       has_account_details_image: bool | None = None,
+       has_cdm_account_details_image: bool | None = None) -> dict:
     out = {
         "id": a.id,
         "referenceNumber": a.reference_number,
@@ -425,6 +439,8 @@ def _a(a: AccountMaster, merchant_name: str | None = None,
         "lastMaintenanceTime": a.last_maintenance_time,
         "highestCredit": round(a.highest_credit or 0.0, 2),
         "highestDebit": round(a.highest_debit or 0.0, 2),
+        # The account's HARD daily ceiling for CDM deposits only. 0 = unconfigured.
+        "cdmDailyLimit": round(getattr(a, "cdm_daily_limit", 0.0) or 0.0, 2),
         "merchantName": merchant_name or a.account_name,
     }
     # Whether an Admin has uploaded this account's Account Details Image. Only the list/get routes
@@ -432,6 +448,9 @@ def _a(a: AccountMaster, merchant_name: str | None = None,
     # routes that return an account omit it rather than report a guessed False.
     if has_account_details_image is not None:
         out["hasAccountDetailsImage"] = has_account_details_image
+    # The CDM image is a SECOND, independent image — never a fallback for the one above.
+    if has_cdm_account_details_image is not None:
+        out["hasCdmAccountDetailsImage"] = has_cdm_account_details_image
     return out
 
 
@@ -468,7 +487,9 @@ async def list_accounts(
         accounts = (await db.execute(select(AccountMaster).order_by(AccountMaster.id.desc()))).scalars().all()
         name_map = await _merchant_name_map(db)
         with_image = await detimg.refs_with_image(db)
-        out = [_a(a, name_map.get(a.reference_number), a.reference_number in with_image)
+        with_cdm_image = await detimg.refs_with_image(db, kind=detimg.CDM_KIND)
+        out = [_a(a, name_map.get(a.reference_number), a.reference_number in with_image,
+                  a.reference_number in with_cdm_image)
                for a in accounts]
         # Cached ~5s: the base account list (global) is the heavy part; the q-filter runs on the
         # cached result so any search term benefits. Read-only.
@@ -517,7 +538,8 @@ async def get_account(
         raise HTTPException(status_code=404, detail="Account not found")
     name_map = await _merchant_name_map(db)
     return _a(a, name_map.get(a.reference_number),
-              (await detimg.get(db, a.reference_number)) is not None)
+              (await detimg.get(db, a.reference_number)) is not None,
+              (await detimg.get(db, a.reference_number, kind=detimg.CDM_KIND)) is not None)
 
 
 @router.post("")
@@ -718,3 +740,125 @@ async def delete_account_details_image(
     )
     await cache_delete("c:accounts:list")
     return detimg.serialize(None, acc.reference_number)
+
+
+# ─── CDM Account Details Image ────────────────────────────────────────────────────────────────
+# A SECOND, independent image beside the one above. A CDM merchant is walking to a cash machine
+# and what they need on screen is not what a UPI payer needs, so the two are configured, stored,
+# replaced and removed separately. Neither is ever a fallback for the other: a CDM deposit whose
+# account has no CDM image is told exactly that, rather than shown the normal one — which would
+# send a merchant to the wrong instructions with real cash in hand.
+
+
+@router.get("/{reference_number}/cdm-account-details-image")
+async def get_cdm_account_details_image(
+    reference_number: str,
+    db: AsyncSession = Depends(get_db),
+    _: User = Depends(get_current_admin),
+):
+    """The account's uploaded CDM Account Details Image (Admin-only), or ``hasImage: false``."""
+    acc = await _account_or_404(db, reference_number)
+    return detimg.serialize(
+        await detimg.get(db, acc.reference_number, kind=detimg.CDM_KIND),
+        acc.reference_number, kind=detimg.CDM_KIND)
+
+
+@router.put("/{reference_number}/cdm-account-details-image")
+async def put_cdm_account_details_image(
+    reference_number: str,
+    data: AccountDetailsImageUpload,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    actor: User = Depends(get_current_admin),
+):
+    """Upload or REPLACE the account's CDM Account Details Image (Admin-only).
+
+    One CDM image per account, and it never touches the normal Account Details Image. Validation
+    runs before anything is stored, so a rejected upload leaves an existing image untouched.
+    """
+    acc = await _account_or_404(db, reference_number)
+    row, previous = await detimg.put(db, acc.reference_number, data.image,
+                                     uploaded_by=actor.name, kind=detimg.CDM_KIND)
+    action = "ACCOUNT_CDM_IMAGE_REPLACED" if previous else "ACCOUNT_CDM_IMAGE_UPLOADED"
+    verb = "replaced" if previous else "uploaded"
+    ip = request.client.host if request and request.client else None
+    await log_event(
+        db, action,
+        f"{acc.reference_number} ({acc.account_name}) CDM account details image {verb} by {actor.name}",
+        actor=actor,
+    )
+    await record_audit(
+        db, action, actor=actor, entity_type="account", entity_id=acc.reference_number,
+        old=(f"sha256 {previous[:12]}" if previous else "No image"),
+        new=f"sha256 {row.sha256[:12]} · {row.content_type} · {row.size_bytes} bytes",
+        reason=acc.account_name, ip=ip,
+    )
+    await cache_delete("c:accounts:list")
+    return detimg.serialize(row, acc.reference_number, kind=detimg.CDM_KIND)
+
+
+@router.delete("/{reference_number}/cdm-account-details-image")
+async def delete_cdm_account_details_image(
+    reference_number: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    actor: User = Depends(get_current_admin),
+):
+    """Remove the account's CDM Account Details Image (Admin-only).
+
+    The normal Account Details Image and every other field on the account are untouched.
+    """
+    acc = await _account_or_404(db, reference_number)
+    removed = await detimg.remove(db, acc.reference_number, kind=detimg.CDM_KIND)
+    if removed is None:
+        return detimg.serialize(None, acc.reference_number, kind=detimg.CDM_KIND)
+    ip = request.client.host if request and request.client else None
+    await log_event(
+        db, "ACCOUNT_CDM_IMAGE_REMOVED",
+        f"{acc.reference_number} ({acc.account_name}) CDM account details image removed by {actor.name}",
+        actor=actor,
+    )
+    await record_audit(
+        db, "ACCOUNT_CDM_IMAGE_REMOVED", actor=actor, entity_type="account",
+        entity_id=acc.reference_number, old=f"sha256 {removed[:12]}", new="No image",
+        reason=acc.account_name, ip=ip,
+    )
+    await cache_delete("c:accounts:list")
+    return detimg.serialize(None, acc.reference_number, kind=detimg.CDM_KIND)
+
+
+@router.put("/{reference_number}/cdm-limit")
+async def update_account_cdm_limit(
+    reference_number: str,
+    data: AccountCdmLimitUpdate,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    actor: User = Depends(get_current_admin),
+):
+    """Set or edit one account's CDM daily limit (Admin-only).
+
+    Never auto-raised and never derived from anything: an Admin chooses this number, and CDM
+    deposits are refused the moment they would take the account past it. 0 clears it back to
+    unconfigured, which means the account can take no CDM at all — not that it can take any amount.
+    """
+    limit = float(data.cdm_daily_limit or 0.0)
+    if limit < 0:
+        raise HTTPException(status_code=400, detail="The CDM daily limit cannot be negative.")
+    acc = await _account_or_404(db, reference_number)
+    before = float(getattr(acc, "cdm_daily_limit", 0.0) or 0.0)
+    acc.cdm_daily_limit = limit
+    await db.flush()
+    ip = request.client.host if request and request.client else None
+    await log_event(
+        db, "ACCOUNT_CDM_LIMIT_UPDATED",
+        f"{acc.reference_number} ({acc.account_name}) CDM daily limit "
+        f"₹{before:,.2f} → ₹{limit:,.2f} by {actor.name}", actor=actor,
+    )
+    await record_audit(
+        db, "ACCOUNT_CDM_LIMIT_UPDATED", actor=actor, entity_type="account",
+        entity_id=acc.reference_number, old=f"{before:.2f}", new=f"{limit:.2f}",
+        reason=(data.reason or "").strip() or acc.account_name, ip=ip,
+    )
+    await cache_delete("c:accounts:list")
+    await cache_delete("c:accounts:balances")
+    return _a(acc)

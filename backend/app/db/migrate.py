@@ -95,6 +95,9 @@ _NEW_COLUMNS = [
     # CDM deposits: the Admin's manual verification record (checklist + CDM/bank-credit references
     # + who confirmed the actual bank credit, and when). NULL on every non-CDM row.
     ("transactions", "cdm_verification", "TEXT"),
+    # What the merchant read off the CDM receipt. Neither is a bank UTR — a CDM slip has none.
+    ("transactions", "cdm_atm_id", "VARCHAR(64)"),
+    ("transactions", "cdm_txn_no", "VARCHAR(64)"),
     # Cancellation reason capture (merchant cancels a pending request).
     ("transactions", "cancel_reason", "TEXT"),
     ("transactions", "cancelled_by", "VARCHAR(128)"),
@@ -146,6 +149,9 @@ _NEW_COLUMNS = [
     # Fixed "Highest Debit" value the admin sets at creation; when >0 a completed debit BELOW it
     # raises a low-debit alert. Default 0 (no alert). Existing accounts keep 0 → no backfill.
     ("account_master", "debit_alert_threshold", "DOUBLE PRECISION DEFAULT 0 NOT NULL"),
+    # The account's HARD daily ceiling for CDM deposits only. 0 = UNCONFIGURED, i.e. no CDM
+    # capacity at all, so every existing account starts closed to CDM until an Admin sets one.
+    ("account_master", "cdm_daily_limit", "DOUBLE PRECISION DEFAULT 0 NOT NULL"),
     # ── Isolated Agent Transaction subsystem: the deposit chain that mirrors the merchant
     # workflow (Account Request → Account Submitted → Slip → Supervisor Approval → Mark Deposit).
     # All additive & nullable, so existing agent rows are untouched.

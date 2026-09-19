@@ -19,7 +19,9 @@ from app.api.routes.system_logs import log_event, record_audit, _a as _audit_row
 from app.services.membership import lookup_member_name, resolve_member_name, normalize_member_id
 from app.services import tg_notify as tgn
 from app.services import cdm
-from app.core.cache import cached_json
+from app.services import account_details_image
+from app.services import cdm_capacity
+from app.core.cache import cache_delete, cached_json
 from app.core.uploads import validate_upload, IMAGE_TYPES, IMAGE_PDF_TYPES
 from app.core import storage
 from app.core.config import settings
@@ -67,7 +69,19 @@ APPROVER_ROLES = {
 # The ONLY Card-specific hop is the Admin's: they submit a payment gateway link where every other
 # deposit type gets an account. Completion is not Card-specific — the Admin's existing /done marks
 # any reviewer-approved deposit (SLIP_SUBMITTED) as DEPOSITED, Card included.
+# Credit and Debit are separate deposit types with one shared workflow. "CARD" is the ORIGINAL
+# value and is kept forever: every card deposit raised before the split carries it, and nothing
+# rewrites a stored row — it still reads as "Credit/Debit Card" because that is genuinely all
+# anyone recorded at the time. New requests name which card it was.
+#
+# The two differ in exactly one thing, and it is on the form rather than here: a CREDIT card
+# deposit has no sending bank account to name. Nothing in this module ever required one — a card
+# deposit is not in ALLOCATABLE_DEPOSIT_TYPES, so `needs_account` is already False for all three —
+# so there is no server-side rule to relax, and none to weaken for Debit by accident.
 CARD_DEPOSIT_TYPE = "CARD"
+CREDIT_CARD_DEPOSIT_TYPE = "CREDIT_CARD"
+DEBIT_CARD_DEPOSIT_TYPE = "DEBIT_CARD"
+CARD_DEPOSIT_TYPES = (CARD_DEPOSIT_TYPE, CREDIT_CARD_DEPOSIT_TYPE, DEBIT_CARD_DEPOSIT_TYPE)
 # Merchant roles allowed to raise a Card deposit and supply its payment evidence (mirrors the
 # frontend selector). Completion is the Admin's, exactly as it is for every other deposit type.
 CARD_OPERATOR_ROLES = ("DEO", "DEPOSIT_OPERATOR")
@@ -97,8 +111,14 @@ def _is_retired_new_deposit_type(deposit_type: str | None) -> bool:
 
 
 def _is_card_deposit(tx: Transaction) -> bool:
-    """True for a deposit raised with Transaction Type = Card."""
-    return tx.type.value.startswith("DEPOSIT") and (tx.deposit_type or "").upper() == CARD_DEPOSIT_TYPE
+    """True for a deposit raised with any of the card types — Credit, Debit, or the pre-split CARD.
+
+    All three run the identical workflow: the Admin submits a payment gateway link where other
+    types get an account, and the operator returns with the slip and UTR. This predicate is what
+    every one of those steps asks, so a new card type is a member of the tuple and nothing else.
+    """
+    return (tx.type.value.startswith("DEPOSIT")
+            and (tx.deposit_type or "").upper() in CARD_DEPOSIT_TYPES)
 
 
 def _validate_payment_link(raw: str | None) -> str:
@@ -804,6 +824,11 @@ def _t(t: Transaction, full: bool = True) -> dict:
         "merchantProof": storage.resolve_value(t.merchant_proof) if full else None,
         "merchantProofs": _resolve_proofs(t.merchant_proofs) if full else None,
         "merchantRef": t.merchant_ref,
+        # CDM deposits: what the merchant read off the machine's receipt. Two separate values from
+        # two separate lines; NULL on every other deposit type and on CDM rows raised before the
+        # fields existed (their machine reference survives in merchantRef).
+        "cdmAtmId": getattr(t, "cdm_atm_id", None),
+        "cdmTxnNo": getattr(t, "cdm_txn_no", None),
         "adminProof": storage.resolve_value(t.admin_proof) if full else None,
         "adminBankImage": storage.resolve_value(t.admin_bank_image) if full else None,  # heavy — detail fetch only (deferred)
         "hasAdminBankImage": bool(t.has_admin_bank_image),        # cheap IS NOT NULL flag — never loads the blob
@@ -1544,6 +1569,14 @@ async def get_transaction_detail(
     # here; async SQLAlchemy can't lazy-load them on attribute access.
     await db.refresh(tx, attribute_names=["merchant_proof", "merchant_proofs", "admin_proof", "admin_bank_image"])
     payload = _t(tx, full=True)
+    # The Account Details Image uploaded on the receiving account THIS deposit was routed to,
+    # resolved from the deposit's own admin_ref — never copied onto the row, and never looked up by
+    # an account the viewer names. The viewer was authorized for this transaction just above, which
+    # is the only authorization the image needs: it can only ever be this deposit's own account.
+    #
+    # Returns None for every deposit type except CDM (see IMAGE_DEPOSIT_TYPES in the service), so
+    # no other type's payload changes shape and no other merchant's screen changes.
+    payload["accountDetailsImage"] = await account_details_image.for_transaction(db, tx)
     # Enrich with the creating merchant's risk level for the details view (not stored on the row).
     creator = (await db.execute(select(User).where(User.id == tx.merchant_id))).scalar_one_or_none()
     payload["riskLevel"] = (creator.risk.value if creator and creator.risk else None)
@@ -2500,7 +2533,7 @@ async def create_deposit(
     # Card is offered to the Data Operator and Deposit Operator only. Enforced here as well as in
     # the selector, so the restriction holds against a request made outside the UI. Only a CARD
     # payload can reach this check — every existing deposit type is unaffected.
-    if dep_type == CARD_DEPOSIT_TYPE and str(current_user.merchant_role or "").upper() not in CARD_OPERATOR_ROLES:
+    if dep_type in CARD_DEPOSIT_TYPES and str(current_user.merchant_role or "").upper() not in CARD_OPERATOR_ROLES:
         raise HTTPException(
             status_code=403,
             detail="A Card deposit can only be raised by a Data Operator or Deposit Operator.")
@@ -2830,7 +2863,21 @@ async def account_submit(
     tx = await _get_tx(tx_id, db)
     if _is_card_deposit(tx):
         return await _card_link_submit(db, tx, data, actor)
-    if not (data.adminBankDetails or data.adminUpiId or data.adminProof or data.adminBankImage):
+    # A CDM deposit's receiving account reaches the merchant as that account's CDM Account Details
+    # Image, so NAMING the account is the whole submission — there are no typed details to send and
+    # nothing to generate. The CDM branch just below validates that the named account is a real
+    # managed one.
+    #
+    # SCOPED TO CDM DELIBERATELY. On demo this same route also retires typed bank details and
+    # per-deposit bank images for EVERY account-backed type (UPI/IMPS/NEFT/RTGS), because there the
+    # account image IS the account details. Production has never had that change, and making it
+    # here would silently rewrite how every bank deposit's details reach a merchant — well outside
+    # a CDM port. Every non-CDM type therefore keeps production's existing rule, untouched.
+    # CDM validates itself in the branch just below, which has its own, more specific refusals
+    # (a UPI ID cannot receive cash; the account must be a managed one). Raising the generic
+    # message here first would replace those with something less useful.
+    if not cdm.is_cdm(tx.deposit_type) and not (
+            data.adminBankDetails or data.adminUpiId or data.adminProof or data.adminBankImage):
         raise HTTPException(
             status_code=400,
             detail="Select an account to send",
@@ -2848,6 +2895,14 @@ async def account_submit(
         if not (data.adminRef or "").strip().upper().startswith("ACC"):
             raise HTTPException(status_code=400,
                                 detail="Select a managed bank account for this CDM deposit.")
+        # The CDM daily limit, enforced HERE because this is the moment capacity is consumed: the
+        # deposit is about to be routed to this account and counts against it from now on. The
+        # check takes a row lock on the account FIRST, so two Admins assigning the same account at
+        # the same instant cannot both read the same remaining figure and together breach it.
+        # An ADDITIONAL restriction — passing it excuses the account from nothing else.
+        await cdm_capacity.check_and_reserve(db, data.adminRef.strip(), tx.amount)
+        # This account's remaining CDM capacity has just changed; /balances caches for ~5s.
+        await cache_delete("c:accounts:balances")
     if data.adminBankImage:
         # Custom image becomes the official bank details — skip the auto-generated card.
         tx.admin_bank_image = _validate_bank_image(data.adminBankImage)
@@ -2907,12 +2962,15 @@ async def submit_slip(
     the payment image AND the UTR are mandatory, a reviewer must be chosen, and the request must
     actually be in a payable phase. Other deposit types keep the existing either/or behaviour."""
     _proofs = _clean_proofs(data.merchantProofs, data.merchantProof)
-    if not (_proofs or data.merchantRef):
+    tx = await _get_own_tx(tx_id, db, current_user)
+    # What counts as evidence depends on the deposit type, so this is decided after the row is
+    # loaded. A CDM deposit has no bank reference to offer INSTEAD of a receipt: the machine's slip
+    # is the evidence, and the two values printed on it are checked below.
+    if not cdm.is_cdm(tx.deposit_type) and not (_proofs or data.merchantRef):
         raise HTTPException(
             status_code=400,
             detail="Upload an image or enter a reference number",
         )
-    tx = await _get_own_tx(tx_id, db, current_user)
     if _is_card_deposit(tx):
         # State gate first: a Card deposit can only take payment evidence while it is awaiting
         # payment (Link Submitted) or has been returned for correction. This is what rejects a
@@ -2931,10 +2989,32 @@ async def submit_slip(
         # Send To Approval feature is switched off, in which case there is nobody to choose).
         if settings.SEND_TO_APPROVAL_ENABLED and data.approverUserId is None and tx.approver_user_id is None:
             raise HTTPException(status_code=400, detail="Select the Manager/Supervisor who should approve this request.")
+    # CDM: the receipt the machine printed carries two different values on two different lines,
+    # and the merchant enters both as printed. The ATM ID says WHICH MACHINE took the cash; the
+    # transaction number is the one that machine issued for this deposit. Neither is derived from
+    # the other and neither is the request's own reference — copying one into the other would make
+    # the pair worthless for tracing the deposit back to a machine.
+    _atm_id = (data.atmId or "").strip()
+    _txn_no = (data.txnNo or "").strip()
+    if cdm.is_cdm(tx.deposit_type):
+        if not _proofs:
+            raise HTTPException(status_code=400, detail="Upload the CDM receipt printed by the machine.")
+        if not _atm_id:
+            raise HTTPException(status_code=400, detail="Enter the ATM ID printed on the CDM receipt.")
+        if not _txn_no:
+            raise HTTPException(status_code=400, detail="Enter the transaction number printed on the CDM receipt.")
     if _proofs:
         tx.merchant_proof = _proofs[0]
         tx.merchant_proofs = json.dumps(_proofs)
-    tx.merchant_ref = data.merchantRef
+    if cdm.is_cdm(tx.deposit_type):
+        tx.cdm_atm_id = _atm_id
+        tx.cdm_txn_no = _txn_no
+        # `merchant_ref` keeps meaning what it has always meant for a CDM deposit: the reference
+        # the machine printed, which IS the transaction number. Set from it rather than the other
+        # way round, so every screen and export that already reads merchant_ref keeps working.
+        tx.merchant_ref = _txn_no
+    else:
+        tx.merchant_ref = data.merchantRef
     # "Send To Approval": the merchant chose an Authorized Approver at this slip step (GA on Demo +
     # Prod). Record who the deposit is addressed to; the request then routes to that approver.
     if settings.SEND_TO_APPROVAL_ENABLED and data.approverUserId is not None:
@@ -2986,13 +3066,13 @@ async def save_cdm_verification(
     db: AsyncSession = Depends(get_db),
     actor: User = Depends(get_current_admin),
 ):
-    """Record what an Admin has manually verified about a CDM deposit. Completes nothing.
+    """Record what an Admin read off the CDM receipt and the bank statement. Completes nothing.
 
-    Saving this is the Admin writing down what they compared — the receipt against the request,
-    and above all the actual bank credit against the designated account. It deliberately does NOT
-    move the status, credit the merchant, or complete the deposit: that is a separate, explicit
-    act (Mark as Done), which reads this record as its gate. Keeping the two apart is what stops
-    "the Admin looked at the receipt" from ever becoming "the merchant was paid".
+    Two values: the ATM ID printed on the receipt, and the bank credit reference / UTR for the
+    credit in the assigned account. Recording them deliberately does NOT move the status, credit
+    the merchant, or complete the deposit: that is a separate, explicit act (Mark as Done), which
+    reads this record as its gate. Keeping the two apart is what stops "the Admin looked at the
+    receipt" from ever becoming "the merchant was paid".
 
     Admin-only, and the actor is the authenticated user — never a synthesised identity.
     """
@@ -3002,18 +3082,22 @@ async def save_cdm_verification(
     if tx.status in _TERMINAL_STATUSES:
         raise HTTPException(status_code=400, detail="This request is closed — its verification can no longer be changed.")
 
+    # Production keeps its own loader here: `_cdm_record` is a demo-only helper, and the deferred
+    # image columns must be loaded explicitly or reading them raises MissingGreenlet.
     await _load_cdm_proof_columns(db, tx)
     previous = cdm.parse(tx.cdm_verification)
-    record = {k: bool(getattr(data, k)) for k in cdm.CHECK_KEYS}
+    # MERGED onto whatever is already recorded, never replacing it. An older record carries fields
+    # this form no longer writes — the six-box checklist, the verified amount and account, the
+    # transcribed deposit date — and they are history: a save today must not erase what an Admin
+    # confirmed under the previous regime.
+    record = dict(previous)
     for field in cdm.TEXT_FIELDS:
         value = getattr(data, field, None)
-        record[field] = value.strip() if isinstance(value, str) else value
-    # Both are required before the deposit can be completed (see cdm.blocking_reasons). They are
-    # stored as entered-and-normalised — the amount as a number, the account trimmed — so the
-    # record carries the figures the Admin compared and not an approximation of them. A blank or
-    # whitespace-only account is stored as NULL rather than "", so "not entered" has one shape.
-    record["verifiedAmount"] = data.verifiedAmount
-    record["verifiedAccountRef"] = (data.verifiedAccountRef or "").strip() or None
+        record[field] = (value.strip() or None) if isinstance(value, str) else value
+    # The credit reference IS the bank-credit confirmation — there is no separate box to tick, so
+    # the stored flag is derived from it rather than asserted alongside it.
+    confirmed = cdm.bank_credit_confirmed(record)
+    record[cdm.BANK_CREDIT_CONFIRMED_FLAG] = confirmed
     # Who actually did this, from the authenticated session — never taken from the payload.
     now = datetime.utcnow()
     record["verifiedBy"] = actor.name
@@ -3021,7 +3105,7 @@ async def save_cdm_verification(
     record["verifiedAt"] = now.isoformat() + "Z"
     # When the bank credit was confirmed, stamped on the transition into confirmed and preserved
     # afterwards — it is the moment the money became real, and re-saving the form must not move it.
-    if record[cdm.BANK_CREDIT_CHECK]:
+    if confirmed:
         record["bankCreditConfirmedAt"] = previous.get("bankCreditConfirmedAt") or (now.isoformat() + "Z")
     tx.cdm_verification = json.dumps(record)
     await db.flush()
@@ -3029,27 +3113,22 @@ async def save_cdm_verification(
     # Audited as two distinct facts: the verification was updated, and — separately — the bank
     # credit was confirmed or withdrawn, because that one is the control that releases the money.
     ip = _client_ip(request)
-    ticked = ", ".join(cdm.CHECK_LABELS[k] for k in cdm.CHECK_KEYS if record[k]) or "nothing yet"
+    atm_id = cdm.field(record, "atmId") or "—"
+    credit_ref = cdm.field(record, cdm.BANK_CREDIT_FIELD) or "—"
     await log_event(db, "CDM_VERIFICATION_UPDATED",
-                    f"{tx.ref}: CDM verification updated by {actor.name} — confirmed: {ticked} · "
-                    f"amount {record.get('verifiedAmount') if record.get('verifiedAmount') is not None else '—'} · "
-                    f"account {record.get('verifiedAccountRef') or '—'}", actor=actor)
-    # The audit carries the FIGURES the Admin verified, not just which boxes they ticked — a
-    # reviewer reading the trail later has to be able to see what was compared against what.
-    _amount = cdm.verified_amount(record)
+                    f"{tx.ref}: CDM verification updated by {actor.name} — ATM ID {atm_id} · "
+                    f"bank credit ref {credit_ref}", actor=actor)
+    # The audit carries the VALUES the Admin recorded and what they are measured against, so a
+    # reviewer reading the trail later can see what was checked without opening the request.
     await record_audit(db, "CDM_VERIFICATION_UPDATED", actor=actor, entity_type=tx.type.value,
-                       entity_id=tx.ref, new=ticked,
-                       reason=f"Verified amount {_inr(_amount) if _amount is not None else '—'} "
-                              f"(requested {_inr(tx.amount)}) · verified account "
-                              f"{cdm.verified_account_ref(record) or '—'} (assigned {tx.admin_ref or '—'}) · "
-                              f"CDM ref {record.get('cdmReference') or '—'} · bank credit ref "
-                              f"{record.get('bankCreditRef') or '—'}", ip=ip)
-    if record[cdm.BANK_CREDIT_CHECK] != bool(previous.get(cdm.BANK_CREDIT_CHECK)):
-        confirmed = record[cdm.BANK_CREDIT_CHECK]
+                       entity_id=tx.ref, new=f"ATM ID {atm_id} · bank credit ref {credit_ref}",
+                       reason=f"Deposit {_inr(tx.amount)} into {tx.admin_ref or '—'} · merchant CDM "
+                              f"ref {tx.merchant_ref or '—'}", ip=ip)
+    if confirmed != cdm.bank_credit_confirmed(previous):
         await record_audit(db, "CDM_BANK_CREDIT_CONFIRMED" if confirmed else "CDM_BANK_CREDIT_WITHDRAWN",
                            actor=actor, entity_type=tx.type.value, entity_id=tx.ref,
-                           old=str(bool(previous.get(cdm.BANK_CREDIT_CHECK))), new=str(confirmed),
-                           reason=record.get("bankCreditRef") or None, ip=ip)
+                           old=str(cdm.bank_credit_confirmed(previous)), new=str(confirmed),
+                           reason=cdm.field(record, cdm.BANK_CREDIT_FIELD) or None, ip=ip)
         await log_event(db, "CDM_BANK_CREDIT_CONFIRMED" if confirmed else "CDM_BANK_CREDIT_WITHDRAWN",
                         f"{tx.ref}: actual bank credit "
                         f"{'confirmed' if confirmed else 'no longer confirmed'} by {actor.name}", actor=actor)

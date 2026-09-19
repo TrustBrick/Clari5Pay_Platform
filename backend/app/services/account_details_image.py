@@ -1,29 +1,37 @@
-"""Account Details Images — the image an Admin uploads ONCE against a managed receiving account.
+"""Account Details Images — uploaded once per receiving account; the ONLY account details a merchant receives.
 
-Admin → Account Management → Bank Account → Account Details Image. Upload, view, replace, remove.
-One image per account, keyed by that account's own reference, so an image can only ever belong to
-one exact account: there is no matching by bank name, IFSC, account type or merchant.
+The Admin uploads the Account Details Image against a managed account in Account Management
+(Admin → Account Management → Bank Account → Account Details Image). From then on, whichever
+deposit the allocation engine — or an Admin's manual assignment — routes to that account shows the
+merchant that account's image, and nothing else about the account: no bank name, account number,
+IFSC or branch as text. Nothing is uploaded per transaction and nothing is copied onto a
+transaction row: the image is resolved from the deposit's own ``admin_ref`` when it is opened.
 
-SCOPE — this module is the Account Management side ONLY. It deliberately contains no notion of a
-transaction: nothing here reads, writes or resolves a deposit, and no merchant-facing payload
-calls it. Configuring an image changes nothing about how a deposit is allocated, what a merchant
-is shown, or what any existing screen does today. It is storage and administration, and that is
-all.
+That covers CDM too. A CDM deposit is cash walked into a machine, so its account is assigned by an
+Admin rather than picked by the engine — but it is still a managed receiving account, the merchant
+still has to know which one, and what they receive is the same image resolved the same way. Which
+account was assigned, not how it was chosen, is the whole of the question.
 
-Security properties worth keeping:
+Four rules this module exists to keep:
 
-  * **Admin-only.** Every route that reaches these functions sits behind ``get_current_admin``.
-    There is no merchant-reachable path to an account image.
-  * **Exact account identity.** ``account_ref`` is a unique FK to ``account_master``; an upload to
-    an unknown account is a 404 before anything is stored, and one account's row can never serve
-    another's image.
-  * **Real image bytes only.** ``validate_image_content`` enforces the MIME whitelist and the 5 MB
-    cap, then checks the decoded bytes actually ARE that image type, and refuses anything that is
-    not a base64 data URL. That last rule matters: a ``storage://`` reference is later presigned,
-    so accepting one from a request would let a caller point an account at any object in the
-    bucket.
-  * **Private objects.** Bytes go through the platform's existing object storage, which stores
-    private objects and hands out short-lived presigned URLs on read. No public URL is created.
+  * **The image is the account details.** For a deposit that uses an Account Details Image
+    (:func:`uses_account_details_image`) the transaction payload carries no account-details text
+    for the merchant side at all. If the account has no image, the merchant is told so — the
+    details are never rebuilt from the database as a fallback.
+  * **The image never influences allocation.** Nothing in services/deposit_allocation reads this
+    table, and it lives outside ``account_master`` precisely so the engine's queries are
+    untouched. An eligible account with no image is exactly as eligible as one with an image.
+  * **A merchant only ever receives the image of the account assigned to THEIR deposit.** There is
+    no lookup by account reference on the merchant side — :func:`for_transaction` derives the
+    account from the transaction, and the caller has already authorized the viewer for that
+    transaction. A merchant cannot name an account and receive its image.
+  * **Uploads keep the platform's security rules.** Validation is ``validate_upload`` (MIME
+    whitelist + 5 MB) plus a strict content check, and the bytes go through the same object
+    storage every other upload uses — private objects, short-lived presigned URLs on read.
+
+Infrastructure names are deliberately NOT renamed with the feature: the table stays
+``account_payment_image`` and so does the object-storage key segment below. Both are identifiers of
+data already stored on demo; renaming them would mean migrating live rows and objects for a label.
 """
 from __future__ import annotations
 
@@ -37,59 +45,104 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import storage
 from app.core.uploads import validate_image_content
-from app.models.models import AccountDetailsImage
+from app.models.models import AccountCdmImage, AccountDetailsImage, Transaction
+from app.services.cdm import CDM_DEPOSIT_TYPE
 
-# The object-storage "field" segment these files are stored under. A storage key, not a label.
+# The deposit types whose receiving account reaches the merchant ONLY as its Account Details Image.
+#
+# The allocatable types plus CDM. CDM is here because it is the same thing from the merchant's side
+# — cash walked into a machine still has to land in a managed account, and the merchant needs that
+# account on screen — and it is a SEPARATE constant from ALLOCATABLE_DEPOSIT_TYPES because the two
+# answer different questions. That tuple decides what the allocation engine may place; this one
+# decides what a merchant is shown. A CDM deposit must stay out of the first (an Admin assigns its
+# account, never the engine) while being in the second, and keeping one name for both would make
+# that impossible to express.
+#
+# PRODUCTION SCOPE: CDM ONLY. On demo this tuple is ALLOCATABLE_DEPOSIT_TYPES + CDM, because there
+# the account image IS the account details for every account-backed deposit. Production has never
+# received that change — its UPI/IMPS/NEFT/RTGS deposits still send typed bank details, and its
+# Admins still attach per-deposit bank images — so widening this tuple here would silently rewrite
+# what every bank-deposit merchant sees. CDM is the one type whose account has only ever reached
+# the merchant as an image, so it is the one type listed.
+IMAGE_DEPOSIT_TYPES = (CDM_DEPOSIT_TYPE,)
+
+# The object-storage "field" segment for these files. A storage key, not a label: existing objects
+# live under it, so it keeps its original spelling.
 STORAGE_FIELD = "account_payment_image"
 LABEL = "account details image"
+NOT_CONFIGURED_MSG = "Account details image is not configured for this account."
+
+# ── The two images an account can carry ────────────────────────────────────────────────────────
+# One account, two independent images: the one a UPI/bank payer is shown, and the one a merchant
+# walking to a cash machine is shown. Same rules, same storage, separate rows — uploading,
+# replacing or removing either leaves the other exactly as it was, and NEITHER is ever a fallback
+# for the other. Showing a CDM merchant the normal image would send them to the wrong instructions,
+# so a missing CDM image says so instead.
+ACCOUNT_KIND = "ACCOUNT"
+CDM_KIND = "CDM"
+CDM_STORAGE_FIELD = "account_cdm_image"
+CDM_LABEL = "CDM account details image"
+CDM_NOT_CONFIGURED_MSG = "CDM account details image is not configured for this account."
+
+_KINDS = {
+    ACCOUNT_KIND: (AccountDetailsImage, STORAGE_FIELD, LABEL, NOT_CONFIGURED_MSG),
+    CDM_KIND: (AccountCdmImage, CDM_STORAGE_FIELD, CDM_LABEL, CDM_NOT_CONFIGURED_MSG),
+}
 
 
-def _store(value: str) -> str:
-    """Hand the validated image to object storage and return what the column should hold.
-
-    With STORAGE_BACKEND unset/"db" this returns the data URL untouched. With "s3" the bytes are
-    uploaded and a ``storage://<key>`` reference comes back. A storage failure becomes a 503 rather
-    than a silent fallback to writing base64 — the fallback would quietly reintroduce row bloat and
-    the operator would have no signal that it happened.
-    """
+def _spec(kind: str):
+    """(model, storage field, upload label, not-configured message) for a kind. Unknown kinds are a
+    programming error, never a caller's input — the routes name the kind, nobody posts it."""
     try:
-        stored, _ = storage.store_value(value, field=STORAGE_FIELD)
-        return stored
-    except storage.StorageError as exc:
-        raise HTTPException(status_code=503,
-                            detail=f"Could not store the uploaded file: {exc}") from exc
+        return _KINDS[kind]
+    except KeyError:                                   # pragma: no cover - defensive
+        raise ValueError(f"unknown account image kind: {kind!r}")
 
 
-async def get(db: AsyncSession, account_ref: str) -> Optional[AccountDetailsImage]:
-    """The image row configured for one account, or None."""
+def kind_for(tx: Transaction) -> str:
+    """Which of the two images THIS deposit's merchant receives. A CDM deposit receives the CDM
+    image; every other account-backed deposit receives the normal one."""
+    from app.services import cdm as cdm_service
+    return CDM_KIND if cdm_service.is_cdm(tx.deposit_type) else ACCOUNT_KIND
+
+
+async def get(db: AsyncSession, account_ref: str, *, kind: str = ACCOUNT_KIND):
+    """The image row of one kind configured for one account, or None."""
+    model = _spec(kind)[0]
     return (await db.execute(
-        select(AccountDetailsImage).where(AccountDetailsImage.account_ref == account_ref)
+        select(model).where(model.account_ref == account_ref)
     )).scalar_one_or_none()
 
 
-async def refs_with_image(db: AsyncSession) -> set[str]:
-    """Every account reference that currently has an image — one light query, no image bytes."""
-    return set((await db.execute(select(AccountDetailsImage.account_ref))).scalars().all())
+async def refs_with_image(db: AsyncSession, *, kind: str = ACCOUNT_KIND) -> set[str]:
+    """Every account reference that currently has an image of this kind — one light query, no
+    image bytes."""
+    model = _spec(kind)[0]
+    return set((await db.execute(select(model.account_ref))).scalars().all())
 
 
-async def put(db: AsyncSession, account_ref: str, data_url: str, *, uploaded_by: str | None
-              ) -> tuple[AccountDetailsImage, Optional[str]]:
-    """Validate, store and set (or REPLACE) the account's image.
+async def put(db: AsyncSession, account_ref: str, data_url: str, *, uploaded_by: str | None,
+              kind: str = ACCOUNT_KIND) -> tuple[object, Optional[str]]:
+    """Validate, store and set (or REPLACE) one of the account's images.
 
-    Returns ``(row, previous_sha256)`` — the previous digest is None on a first upload, and is what
-    the audit trail records so a replacement is traceable. One row per account: a replacement
-    updates that row, it never adds a second image.
-
-    Validation runs BEFORE anything is written or uploaded, so a rejected replacement leaves the
-    account's existing image exactly as it was.
+    Returns ``(row, previous_sha256)`` — the previous digest is None on a first upload, and is
+    what the audit trail records so a replacement is traceable. One row per account PER KIND: a
+    replacement updates that row, it never adds a second image, and it never touches the other kind.
     """
-    value, content_type, raw = validate_image_content(data_url, label=LABEL)
-    stored = _store(value)
+    model, storage_field, label, _ = _spec(kind)
+    value, content_type, raw = validate_image_content(data_url, label=label)
+    # Inlined from the demo-only app.core.proofs.store(): a storage failure becomes a 503 rather
+    # than a silent fallback to writing base64, which would quietly reintroduce the row bloat.
+    try:
+        stored, _ = storage.store_value(value, field=storage_field)
+    except storage.StorageError as exc:
+        raise HTTPException(status_code=503,
+                            detail=f"Could not store the uploaded file: {exc}") from exc
     digest = hashlib.sha256(raw).hexdigest()
-    row = await get(db, account_ref)
+    row = await get(db, account_ref, kind=kind)
     previous = row.sha256 if row else None
     if row is None:
-        row = AccountDetailsImage(account_ref=account_ref)
+        row = model(account_ref=account_ref)
         db.add(row)
     row.image = stored
     row.content_type = content_type
@@ -101,12 +154,10 @@ async def put(db: AsyncSession, account_ref: str, data_url: str, *, uploaded_by:
     return row, previous
 
 
-async def remove(db: AsyncSession, account_ref: str) -> Optional[str]:
-    """Remove the account's image. Returns the removed digest, or None when there was none.
-
-    The account itself is untouched — no field of ``account_master`` is read or written here.
-    """
-    row = await get(db, account_ref)
+async def remove(db: AsyncSession, account_ref: str, *, kind: str = ACCOUNT_KIND) -> Optional[str]:
+    """Remove one of the account's images, leaving the other kind untouched. Returns the removed
+    digest, or None when there was none."""
+    row = await get(db, account_ref, kind=kind)
     if row is None:
         return None
     digest = row.sha256
@@ -115,13 +166,14 @@ async def remove(db: AsyncSession, account_ref: str) -> Optional[str]:
     return digest
 
 
-def serialize(row: Optional[AccountDetailsImage], account_ref: str) -> dict:
-    """The Admin-facing description of an account's image (image resolved for display)."""
+def serialize(row, account_ref: str, *, kind: str = ACCOUNT_KIND) -> dict:
+    """The Admin-facing description of one of an account's images (image resolved for display)."""
     if row is None:
-        return {"referenceNumber": account_ref, "hasImage": False, "image": None,
+        return {"referenceNumber": account_ref, "kind": kind, "hasImage": False, "image": None,
                 "contentType": None, "sizeBytes": None, "uploadedAt": None, "uploadedBy": None}
     return {
         "referenceNumber": account_ref,
+        "kind": kind,
         "hasImage": True,
         # A presigned URL (object storage) or the data URL itself; None only when a stored object
         # cannot currently be signed, which hasImage=True still makes visible.
@@ -130,4 +182,52 @@ def serialize(row: Optional[AccountDetailsImage], account_ref: str) -> dict:
         "sizeBytes": row.size_bytes,
         "uploadedAt": row.uploaded_at.isoformat() + "Z" if row.uploaded_at else None,
         "uploadedBy": row.uploaded_by,
+    }
+
+
+def uses_account_details_image(tx: Transaction) -> bool:
+    """Whether a transaction's receiving account reaches the merchant ONLY as its Account Details Image.
+
+    A deposit of an account-backed type — the allocatable types and CDM. For these, no
+    account-details text (bank name, account number, IFSC, branch, UPI ID, allocation snapshot)
+    goes to the merchant side, whether the account was chosen automatically by the engine or
+    assigned by an Admin. Cash, Crypto and Card keep the exact screens and payloads they have.
+    """
+    return (
+        tx.type is not None and tx.type.value.startswith("DEPOSIT")
+        and (tx.deposit_type or "").strip().upper() in IMAGE_DEPOSIT_TYPES
+    )
+
+
+def applies_to(tx: Transaction) -> bool:
+    """Whether a transaction shows an Account Details Image right now: an account-backed deposit
+    that HAS a receiving account assigned. A request still unplaced has no account, so no image."""
+    return uses_account_details_image(tx) and bool((tx.admin_ref or "").strip())
+
+
+async def for_transaction(db: AsyncSession, tx: Transaction) -> Optional[dict]:
+    """The Account Details Image for the account assigned to THIS deposit, for its detail payload.
+
+    The CALLER must already have authorized the viewer for ``tx`` — this function performs no
+    access check of its own, exactly like ``storage.presigned_url``. The account is taken from the
+    transaction alone, so the answer can only ever be this deposit's own account, and the KIND is
+    taken from the deposit type: a CDM deposit gets the CDM image, everything else the normal one.
+
+    Returns None when the transaction does not show an account image at all, and a dict with
+    ``hasImage=False`` and the not-configured message for ITS OWN KIND when its account simply has
+    none — so the merchant screen says so plainly. Nothing is substituted in that case: not the
+    account details as text, and not the other image.
+    """
+    if not applies_to(tx):
+        return None
+    ref = tx.admin_ref.strip()
+    kind = kind_for(tx)
+    row = await get(db, ref, kind=kind)
+    return {
+        "accountRef": ref,
+        "kind": kind,
+        "hasImage": row is not None,
+        "image": storage.resolve_value(row.image) if row else None,
+        "contentType": row.content_type if row else None,
+        "message": None if row else _spec(kind)[3],
     }

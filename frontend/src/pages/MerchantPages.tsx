@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { T } from '../utils/theme';
-import { fmt, typeLabel, depositTypeLabel, depositDetailLabel, memberLabel, DEPOSIT_TYPE_OPTIONS, txnTypeOptionsFor, fileToDataUrl, downloadDataUrl, downloadText, merchantRoleLabel, reviewerRoleCode, auditActionLabel, nameWithRole, clientApproverLabel, isInternalRole, clientRemarkActor, clientAuditActor, formatDate, formatDateTime, formatIndianAmountInput, parseIndianAmount, chatTime, chatDateLabel, formatBytes, isChatImage, chatAttachmentError, readChatAttachment, openDataUrl, CHAT_ACCEPT, COUNTRY_CODES, INDIAN_STATES, isCryptoTx, isCardDeposit, formatIstParts, CDM_TXN_TYPE, isCdmDeposit } from '../utils/helpers';
+import { fmt, typeLabel, depositTypeLabel, depositDetailLabel, memberLabel, DEPOSIT_TYPE_OPTIONS, txnTypeOptionsFor, fileToDataUrl, downloadDataUrl, downloadText, merchantRoleLabel, reviewerRoleCode, auditActionLabel, nameWithRole, clientApproverLabel, isInternalRole, clientRemarkActor, clientAuditActor, formatDate, formatDateTime, formatIndianAmountInput, parseIndianAmount, chatTime, chatDateLabel, formatBytes, isChatImage, chatAttachmentError, readChatAttachment, openDataUrl, CHAT_ACCEPT, COUNTRY_CODES, INDIAN_STATES, isCryptoTx, isCardDeposit, isCreditCardDeposit, formatIstParts, CDM_TXN_TYPE, isCdmDeposit } from '../utils/helpers';
 import { Card, StatCard, Btn, Input, Sel, RiskBadge, StatusChart, LoadingScreen, Modal, Badge, BankNamesDatalist, CountUp, Skeleton, ReasonModal, Pager, SearchSelect, PhoneField, enterSubmit, CopyButton } from '../components/UI';
 import { Icon } from '../components/Icon';
 import { TxnTimeline, type TlStep } from '../components/TxnTimeline';
@@ -19,7 +19,7 @@ import { useToast } from '../context/ToastContext';
 import { useAuth } from '../context/AuthContext';
 import { BANK_NAMES } from '../utils/ifsc';
 import { bankLogoIcon } from '../components/BankLogo';
-import type { Transaction, User, SupportMessage, BalanceSummary, MerchantBankAccount, NewsPost, AuditLogEntry, Notification } from '../types';
+import type { Transaction, User, SupportMessage, BalanceSummary, MerchantBankAccount, NewsPost, AuditLogEntry, Notification, DepositAccountImage } from '../types';
 
 // The Reports module lives in its own file; re-exported here so App.tsx imports stay grouped.
 export { ReportsPage } from './ReportsPage';
@@ -211,6 +211,46 @@ const SlipRow = ({ k, v, copy }: { k: string; v: React.ReactNode; copy?: string 
   </div>
 );
 
+// ─── Receiving account's Account Details Image ────────────────────────────
+// The image the Admin uploaded ONCE on the account this deposit was routed to, in Account
+// Management. On production this reaches CDM deposits only: cash walked into a machine has to land
+// in a managed account, and the merchant needs to see WHICH ONE before they hand over the notes.
+// The server resolves it from the deposit's own account, so this can only ever be that account's
+// image — the browser never names an account and receives nothing about any other. An account with
+// no CDM image uploaded still takes the deposit; the merchant is then told plainly that no account
+// details have been sent, rather than being handed the normal image, which would send them to the
+// wrong instructions with cash in hand.
+const ACCOUNT_IMAGE_EXT: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/webp': 'webp' };
+const ACCOUNT_IMAGE_MISSING = 'Account details image is not configured for this account.';
+const AccountDetailsImagePanel: React.FC<{ img: DepositAccountImage; txRef: string }> = ({ img, txRef }) => {
+  const src = img.hasImage ? img.image : null;
+  const ext = ACCOUNT_IMAGE_EXT[(img.contentType || '').toLowerCase()] || 'png';
+  return (
+    <div style={{ marginTop:14 }}>
+      <p style={{ fontSize:11,fontWeight:800,color:T.textMuted,textTransform:'uppercase',letterSpacing:'0.05em',margin:'0 0 8px' }}>Account Details Image</p>
+      {src ? (
+        <>
+          <div role="button" tabIndex={0} title="Click to view larger" onClick={()=>openDataUrl(src)}
+            onKeyDown={e=>{ if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDataUrl(src); } }}
+            style={{ cursor:'zoom-in' }}>
+            <ReceiptImage src={src} alt="Account Details Image" />
+          </div>
+          <div style={{ display:'flex',gap:8,marginTop:6 }}>
+            <Btn size="sm" variant="ghost" onClick={()=>openDataUrl(src)}><Icon name="view" size={14} /> View</Btn>
+            <Btn size="sm" variant="ghost" onClick={()=>downloadDataUrl(src, `account-details-${txRef}.${ext}`)}><Icon name="download" size={14} /> Download</Btn>
+          </div>
+        </>
+      ) : (
+        <p style={{ fontSize:12,color:T.textMuted,margin:0,background:T.canvas,borderRadius:10,padding:'10px 12px' }}>
+          {img.hasImage
+            ? 'The Account Details Image for this account could not be loaded right now. Please refresh, or contact support if it does not appear.'
+            : `${img.message || ACCOUNT_IMAGE_MISSING} No account details have been sent for this request — please contact support before paying.`}
+        </p>
+      )}
+    </div>
+  );
+};
+
 export const MerchantSlipModal: React.FC<{
   tx: Transaction;
   onClose: () => void;
@@ -219,6 +259,12 @@ export const MerchantSlipModal: React.FC<{
   const { showToast } = useToast();
   const [proofs, setProofs] = useState<string[]>([]);
   const [ref, setRef] = useState('');
+  // CDM only: the two values printed on the machine's receipt. Two different lines of the same
+  // slip — the ATM ID names the machine the cash went into, the TXN NO is the number that machine
+  // printed for this deposit. Kept apart on purpose: copying one into the other, or filling either
+  // from the request's own reference, would make the pair useless for tracing the cash back.
+  const [atmId, setAtmId] = useState('');
+  const [txnNo, setTxnNo] = useState('');
   const [loading, setLoading] = useState(false);
   // "Send To Approval" (demo): once the slip proof uploads, the merchant chooses the Authorized
   // Approver who should review this deposit — revealed here rather than on the create form.
@@ -282,21 +328,37 @@ export const MerchantSlipModal: React.FC<{
     await copy(paymentLink, 'Payment link');
   };
 
-  // Both the UTR number and at least one payment proof are mandatory when submitting a slip; in demo
-  // the Authorized Approver (revealed after the proof uploads) is required too.
-  const canSubmit = proofs.length > 0 && !!ref.trim() && (!SEND_TO_APPROVAL_ENABLED || !!approverId);
+  // What this step requires: a proof image, plus the reference that identifies the payment — a
+  // bank UTR for every other deposit type, and for CDM the two values printed on the machine's
+  // receipt (ATM ID and TXN NO). In demo the Authorized Approver, revealed once the proof uploads,
+  // is required too. `submit` re-checks all of it, so the two cannot drift.
+  const canSubmit = proofs.length > 0
+    && (isCdm ? (!!atmId.trim() && !!txnNo.trim()) : !!ref.trim())
+    && (!SEND_TO_APPROVAL_ENABLED || !!approverId);
   // Slip submission applies to deposits awaiting the merchant's payment proof, or those a
   // Supervisor returned for resubmission (the Data Operator re-uploads the correct slip).
   const canSubmitSlip = tx.type.startsWith('DEPOSIT') && (tx.status === 'ACCOUNT_SUBMITTED' || tx.status === 'RESUBMITTED');
   const adminLabel = tx.type.startsWith('DEPOSIT') ? 'Payment Details from Agent' : 'Payment Receipt from Agent';
 
   const submit = async () => {
-    if (!ref.trim()) { showToast('Enter the UTR number', 'error'); return; }
-    if (!proofs.length) { showToast('Upload the payment proof', 'error'); return; }
+    // A CDM receipt has no UTR on it. What the merchant reads off the slip is the machine's ID and
+    // the number that machine printed, so those are what this step requires — the bank's credit
+    // reference belongs to a bank transfer and is not a thing the payer can know at a CDM.
+    if (isCdm) {
+      if (!atmId.trim()) { showToast('Enter the ATM ID from the CDM receipt', 'error'); return; }
+      if (!txnNo.trim()) { showToast('Enter the TXN NO from the CDM receipt', 'error'); return; }
+    } else if (!ref.trim()) {
+      showToast('Enter the UTR number', 'error'); return;
+    }
+    if (!proofs.length) { showToast(isCdm ? 'Upload the CDM receipt' : 'Upload the payment proof', 'error'); return; }
     if (SEND_TO_APPROVAL_ENABLED && !approverId) { showToast('Select an Authorized Approver.', 'error'); return; }
     setLoading(true);
     try {
-      await transactionAPI.submitSlip(tx.id, { merchantProofs: proofs, merchantRef: ref.trim() || undefined,
+      await transactionAPI.submitSlip(tx.id, { merchantProofs: proofs,
+        // A CDM receipt carries the two machine values instead of a bank UTR; every other deposit
+        // type keeps the single reference it has always sent.
+        ...(isCdm ? { atmId: atmId.trim(), txnNo: txnNo.trim() }
+                  : { merchantRef: ref.trim() || undefined }),
         ...(SEND_TO_APPROVAL_ENABLED && approverId ? { approverUserId: Number(approverId) } : {}) });
       fireConfetti();
       showToast('Payment proof submitted');
@@ -309,9 +371,11 @@ export const MerchantSlipModal: React.FC<{
     }
   };
 
-  const helper = canSubmit
-    ? 'UTR number and proof attached — ready to submit.'
-    : 'Both the UTR number and a payment proof image are required.';
+  const helper = isCdm
+    ? (canSubmit ? 'ATM ID, TXN NO and receipt attached — ready to submit.'
+                 : 'The ATM ID, the TXN NO and at least one receipt image are required.')
+    : (canSubmit ? 'UTR number and proof attached — ready to submit.'
+                 : 'Both the UTR number and a payment proof image are required.');
 
   // A custom uploaded image overrides the auto-generated card for this transaction.
   const bankImageSrc = imgs.adminBankImage || null;
@@ -404,7 +468,15 @@ export const MerchantSlipModal: React.FC<{
             <p style={{ fontSize:12,color:T.textMuted,margin:0 }}>Awaiting updates from Agent.</p>}
         </div>
 
-        {/* A custom uploaded image overrides the auto-generated card; otherwise show the auto card PNG. */}
+        {/* The Account Details Image uploaded on this deposit's receiving account (Account
+            Management). For these deposits it is the ONLY account detail sent — the block above
+            carries no bank name, account number, IFSC or UPI ID, because the server withholds all
+            of it. Arrives with the detail fetch; absent for types that are not paid into a managed
+            account (Cash, Crypto, Card). */}
+        {record.accountDetailsImage && <AccountDetailsImagePanel img={record.accountDetailsImage} txRef={tx.ref} />}
+        {/* Historical requests only: an image attached to the deposit itself before the account
+            details image moved to Account Management. New requests never carry one, so they show
+            only the account's own image above. */}
         {bankImageSrc
           ? <ReceiptImage src={bankImageSrc} alt="Bank details" />
           : imgs.adminProof && <ReceiptImage src={imgs.adminProof} alt="Admin details" />}
@@ -437,9 +509,20 @@ export const MerchantSlipModal: React.FC<{
               before the deposit is completed.
             </p>
           )}
-          <Input label={isCdm ? 'CDM Reference Number' : 'UTR Number'} value={ref} onChange={e=>setRef(e.target.value)}
-            placeholder={isCdm ? 'The reference printed on the CDM receipt' : 'Bank UTR / payment reference'} required />
-          <MultiProofUpload values={proofs} onChange={setProofs} label={isCdm ? 'Upload CDM Receipt (up to 3)' : 'Upload Slip (up to 3)'} required />
+          {isCdm ? (
+            <>
+              <Input label="ATM ID" value={atmId} onChange={e=>setAtmId(e.target.value)}
+                placeholder="Enter ATM ID from the CDM receipt" required
+                hint="The machine's ID, printed near the top of the receipt." />
+              <Input label="TXN NO" value={txnNo} onChange={e=>setTxnNo(e.target.value)}
+                placeholder="Enter transaction number from the CDM receipt" required
+                hint="The transaction number the machine printed for this deposit — not the ATM ID." />
+            </>
+          ) : (
+            <Input label="UTR Number" value={ref} onChange={e=>setRef(e.target.value)}
+              placeholder="Bank UTR / payment reference" required />
+          )}
+          <MultiProofUpload values={proofs} onChange={setProofs} label={isCdm ? 'Upload CDM Receipt' : 'Upload Slip'} required />
           {/* Send To Approval — revealed only after the slip proof uploads; the merchant chooses who
               reviews this deposit, then it routes to that approver (Supervisor review). Demo only. */}
           {SEND_TO_APPROVAL_ENABLED && proofs.length > 0 && (
@@ -471,7 +554,7 @@ const METHOD_BUCKETS: Array<{ label: string; color: string; match: string[] }> =
   { label: 'UPI', color: T.info, match: ['UPI', 'QR'] },
   { label: 'Cash', color: T.warning, match: ['CASH'] },
   { label: 'Crypto', color: '#f97316', match: ['CRYPTO', 'USDT'] },
-  { label: 'Card', color: '#8b5cf6', match: ['CARD'] },
+  { label: 'Credit/Debit Card', color: '#8b5cf6', match: ['CARD', 'CREDIT_CARD', 'DEBIT_CARD'] },
 ];
 
 export const MerchantDashboard: React.FC<{ user: User; onNavigate?: (page: string) => void }> = ({ user, onNavigate }) => {
@@ -672,7 +755,13 @@ export const DepositForm: React.FC<{ user: User; onSubmitted?: () => void }> = (
   // The form therefore asks for the amount and the member only; the receipt is uploaded later,
   // once the cash has actually been deposited.
   const isCdm = form.depositType === CDM_TXN_TYPE;
-  const isBankLike = !isCash && !isCrypto && !isCdm;   // UPI / IMPS / NEFT / RTGS / Card collect a bank account
+  // Which types name the account the money is sent FROM. A DEBIT card is paid from a bank
+  // account and still names it; a CREDIT card is not paid from one at all, so asking would be
+  // asking for something that does not exist. This is the whole difference between the two, and
+  // it drives the section, the validation and the payload together — hiding the fields while
+  // still requiring them would just move the dead end.
+  const isCreditCard = isCreditCardDeposit(form.depositType);
+  const isBankLike = !isCash && !isCrypto && !isCdm && !isCreditCard;
   // "Send To Approval" appears on THIS form only for CASH/CRYPTO — the one deposit type whose proof
   // is uploaded here, so the approver is revealed once that proof uploads. UPI/bank deposits carry no
   // proof on this form: their approver is chosen later, at the Pay & Submit Proof step (MerchantSlipModal).
@@ -764,17 +853,10 @@ export const DepositForm: React.FC<{ user: User; onSubmitted?: () => void }> = (
           <MultiProofUpload values={proofs} onChange={setProofs} label="Proof / Image Upload" required />
         </div>
       )}
-      {isCdm && (
-        <div style={{ background:T.infoBg,borderRadius:12,padding:'12px 14px',margin:'4px 0 14px' }}>
-          <p style={{ fontSize:11,fontWeight:800,color:T.textMain,textTransform:'uppercase',letterSpacing:'0.05em',margin:'0 0 8px' }}>Cash Deposit Machine</p>
-          <p style={{ fontSize:12,color:T.textMuted,margin:0,lineHeight:1.6 }}>
-            Submit this request first. The agent will accept it and send you the bank account to
-            deposit into — do not deposit cash before you receive it. Once the CDM has printed your
-            receipt, open this request and upload the receipt.
-            The deposit is credited only after the agent confirms the cash reached that account.
-          </p>
-        </div>
-      )}
+      {/* A CDM request carries no extra fields and no standing instructions: the form asks for the
+          member and the amount like any other deposit, and the workflow tells the merchant what to
+          do next when there is something to do — the account arrives as its Account Details Image,
+          and the receipt upload appears on the request once it has. */}
       {isCrypto && (
         <div style={{ background:T.canvas,borderRadius:12,padding:'12px 14px',margin:'4px 0 14px' }}>
           <p style={{ fontSize:11,fontWeight:800,color:T.textMain,textTransform:'uppercase',letterSpacing:'0.05em',margin:'0 0 8px' }}>Crypto (USDT) Details</p>

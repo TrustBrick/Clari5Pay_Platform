@@ -192,7 +192,9 @@ async def test_admin_uploads_an_image_against_the_account_and_reads_it_back(db):
 async def test_an_account_with_no_image_says_so_rather_than_erroring(db):
     await _account(db, "ACC1", name="Account A")
     out = await acr.get_account_details_image("ACC1", db, _admin())
-    assert out == {"referenceNumber": "ACC1", "hasImage": False, "image": None,
+    # `kind` joined the payload with the CDM port: an account now carries two independent images
+    # and every answer says which one it is about, so neither can be mistaken for the other.
+    assert out == {"referenceNumber": "ACC1", "kind": "ACCOUNT", "hasImage": False, "image": None,
                    "contentType": None, "sizeBytes": None, "uploadedAt": None, "uploadedBy": None}
 
 
@@ -421,20 +423,92 @@ def test_the_service_has_no_transaction_surface():
     The Account Management image must not acquire any knowledge of deposits, allocation or the
     merchant side. If any of these appear here, the scope of this change has grown.
     """
+    # The CDM port deliberately widened this: the service now answers "which image does THIS
+    # deposit show", because a CDM merchant is sent the CDM image of the account they were
+    # assigned. The guard therefore moved rather than disappeared — what it pins now is that the
+    # widening stopped at CDM.
+    assert detimg.IMAGE_DEPOSIT_TYPES == ("CDM",),         "image delivery must stay CDM-only on production; widening it changes every bank deposit"
     source = inspect.getsource(detimg)
-    for banned in ("Transaction", "for_transaction", "applies_to", "admin_ref",
-                   "allocation", "deposit_allocation", "merchant_id"):
+    for banned in ("allocation_snapshot", "merchant_id", "allocate_deposit_account"):
         assert banned not in source, banned
-    # The public API is the five Account Management operations and nothing else.
     public = {n for n, v in vars(detimg).items()
               if callable(v) and not n.startswith("_") and getattr(v, "__module__", "") == detimg.__name__}
-    assert public == {"get", "refs_with_image", "put", "remove", "serialize"}
+    assert public == {"get", "refs_with_image", "put", "remove", "serialize",
+                      "applies_to", "for_transaction", "kind_for", "uses_account_details_image"}
 
 
 def test_no_other_route_module_uses_the_account_image_service():
-    """Only Account Management reaches it — transactions.py in particular must not."""
+    """transactions.py reaches it for ONE thing: delivering a CDM deposit its account image."""
     from app.api.routes import transactions as txr
-    for module in (txr,):
-        source = inspect.getsource(module)
-        assert "account_details_image" not in source, module.__name__
-        assert "AccountDetailsImage" not in source, module.__name__
+    source = inspect.getsource(txr)
+    # Exactly one delivery call, and it is the detail payload's.
+    assert source.count("account_details_image.for_transaction") == 1
+    # And nothing else from the service leaks into the transaction routes.
+    for banned in ("account_details_image.put", "account_details_image.remove",
+                   "account_details_image.refs_with_image", "AccountDetailsImage"):
+        assert banned not in source, banned
+
+
+# ═══ The CDM image is a SECOND, independent image ═════════════════════════════════════════════
+# Added by the CDM production port. A CDM merchant is walking to a cash machine and what they
+# need on screen is not what a UPI payer needs, so an account carries two images that are
+# configured, stored, replaced and removed separately. The rule that matters for real money:
+# NEITHER IS EVER A FALLBACK FOR THE OTHER — an account with only a normal image must not send a
+# CDM merchant to the wrong instructions with cash in hand.
+
+
+async def _upload_cdm(db, ref: str, image: str):
+    return await acr.put_cdm_account_details_image(
+        ref, AccountDetailsImageUpload(image=image), _Req(), db, _admin())
+
+
+@pytest.mark.asyncio
+async def test_one_account_carries_both_images_independently(db):
+    await _account(db, "ACC1", name="Account A")
+    await _upload(db, "ACC1", _png("normal"))
+    await _upload_cdm(db, "ACC1", _png("cdm"))
+
+    normal = await acr.get_account_details_image("ACC1", db, _admin())
+    cdm_img = await acr.get_cdm_account_details_image("ACC1", db, _admin())
+
+    assert normal["hasImage"] and cdm_img["hasImage"]
+    assert normal["kind"] == "ACCOUNT" and cdm_img["kind"] == "CDM"
+    assert normal["image"] != cdm_img["image"], "two separate images, not one shared row"
+
+
+@pytest.mark.asyncio
+async def test_a_normal_image_is_never_served_as_the_cdm_one(db):
+    """The one that would put a merchant at the wrong machine."""
+    await _account(db, "ACC1", name="Account A")
+    await _upload(db, "ACC1", _png("normal"))
+
+    out = await acr.get_cdm_account_details_image("ACC1", db, _admin())
+
+    assert out["hasImage"] is False and out["image"] is None
+    assert out["kind"] == "CDM"
+
+
+@pytest.mark.asyncio
+async def test_removing_one_image_leaves_the_other(db):
+    await _account(db, "ACC1", name="Account A")
+    await _upload(db, "ACC1", _png("normal"))
+    await _upload_cdm(db, "ACC1", _png("cdm"))
+
+    await acr.delete_cdm_account_details_image("ACC1", _Req(), db, _admin())
+
+    assert (await acr.get_account_details_image("ACC1", db, _admin()))["hasImage"] is True
+    assert (await acr.get_cdm_account_details_image("ACC1", db, _admin()))["hasImage"] is False
+
+
+@pytest.mark.asyncio
+async def test_replacing_the_cdm_image_does_not_touch_the_normal_one(db):
+    await _account(db, "ACC1", name="Account A")
+    await _upload(db, "ACC1", _png("normal"))
+    await _upload_cdm(db, "ACC1", _png("cdm-first"))
+    before = (await acr.get_account_details_image("ACC1", db, _admin()))["image"]
+
+    await _upload_cdm(db, "ACC1", _png("cdm-second"))
+
+    after = await acr.get_account_details_image("ACC1", db, _admin())
+    assert after["image"] == before
+    assert (await acr.get_cdm_account_details_image("ACC1", db, _admin()))["image"] != before
