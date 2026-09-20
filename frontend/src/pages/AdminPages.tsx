@@ -348,8 +348,30 @@ const RequestModal: React.FC<{
                   {tx.adminUpiId && <Row k="UPI ID" v={tx.adminUpiId} />}
                   {tx.adminBankDetails && <p style={{ margin:0,whiteSpace:'pre-line',lineHeight:1.6,color:T.textMain,fontWeight:600 }}>{tx.adminBankDetails}</p>}
                   {tx.hasAdminBankImage && !tx.adminBankDetails && <p style={{ margin:0,color:T.textMuted }}>Custom bank details image sent.</p>}
+                  {/* A CDM assignment sends the ACCOUNT and nothing else — no typed details, no UPI
+                      ID, no per-deposit image — so every field above is empty and this box rendered
+                      as a blank bar. Naming the account is the minimum: it is what was actually
+                      sent, and the image below is what the merchant saw. */}
+                  {!tx.adminUpiId && !tx.adminBankDetails && !tx.hasAdminBankImage && tx.adminRef &&
+                    <Row k="Account" v={tx.adminRef} />}
                 </div>
               ) : <div style={{ padding:24,textAlign:'center',color:T.textMuted,background:T.canvas,borderRadius:10,fontSize:12 }}>Not sent yet</div>}
+              {/* What the merchant ACTUALLY received, resolved by the server from the deposit's own
+                  account. On production this is present for CDM only; every other type sends the
+                  typed details above. Without it an Admin had no way to check what a CDM merchant
+                  was shown — which is the one thing worth checking when they say they saw nothing. */}
+              {record.accountDetailsImage && (record.accountDetailsImage.hasImage && record.accountDetailsImage.image
+                ? <>
+                    <p style={{ fontSize:11,color:T.textMuted,margin:'8px 0 6px' }}>
+                      {record.accountDetailsImage.kind === 'CDM' ? 'CDM Account Details Image' : 'Account Details Image'} sent to the merchant:
+                    </p>
+                    <ReceiptImage src={record.accountDetailsImage.image} alt="Account Details Image" />
+                  </>
+                : <p style={{ fontSize:12,color:T.danger,margin:'8px 0 0',fontWeight:700 }}>
+                    {record.accountDetailsImage.hasImage
+                      ? 'That image could not be loaded right now — refresh to retry.'
+                      : `${record.accountDetailsImage.message || 'No image is configured for this account.'} The merchant has received NO account details — upload one on ${record.accountDetailsImage.accountRef} in Account Management.`}
+                  </p>)}
               {imgs.adminProof && <ReceiptImage src={imgs.adminProof} alt="Account details" />}
               {imgs.adminBankImage && <ReceiptImage src={imgs.adminBankImage} alt="Bank details" />}
             </>
