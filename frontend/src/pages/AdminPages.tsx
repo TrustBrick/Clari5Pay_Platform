@@ -497,7 +497,11 @@ const RequestModal: React.FC<{
                 <p style={{ fontSize:11,color:T.success,margin:'-8px 0 10px',fontWeight:600 }}><Icon name="refresh" size={12} /> Reused from Member {tx.memberId}'s previous deposit — change it if needed.</p>
               )}
               <p style={{ fontSize:11,color:T.textMuted,margin:'0 0 12px' }}>A PNG of the selected account is auto-generated and sent to the merchant.</p>
-              {/* Optional: upload a custom bank-details image. When set, it overrides the auto card. */}
+              {/* Optional: upload a custom bank-details image. When set, it overrides the auto card.
+                  NOT offered for CDM: that deposit sends the account's own CDM Account Details Image
+                  and nothing else, so `sendAccount` never forwards this file. Offering an upload that
+                  is silently discarded is how an Admin ends up certain they sent an image. */}
+              {!isCdm && (
               <div style={{ marginBottom:12,paddingTop:12,borderTop:`1px solid ${T.borderLight}` }}>
                 <p style={{ fontSize:11,fontWeight:800,color:T.textMuted,textTransform:'uppercase',letterSpacing:'0.05em',marginBottom:6 }}>Upload Bank Details Image (optional)</p>
                 <input type="file" accept="image/jpeg,image/png,image/webp" onChange={onBankImage} style={{ fontSize:12 }} />
@@ -509,6 +513,27 @@ const RequestModal: React.FC<{
                 )}
                 <p style={{ fontSize:11,color:T.textMuted,margin:'6px 0 0' }}>JPG, JPEG, PNG or WEBP. Re-select to replace. If uploaded, this image is sent instead of the auto-generated card.</p>
               </div>
+              )}
+              {/* WHICH image this deposit will actually send. CDM only, because CDM is the one type
+                  on production whose account reaches the merchant as an image — every other type
+                  still sends typed bank details or the card above, and saying otherwise here would
+                  describe demo's behaviour rather than this system's.
+                  The slot checked is the CDM one: an Admin who had uploaded the ORDINARY Account
+                  Details Image was otherwise left to assume their merchant was covered, and the two
+                  images are deliberately never a fallback for each other. */}
+              {isCdm && (() => {
+                const chosen = accounts.find(a => a.referenceNumber === accountRef);
+                const noImage = !!chosen && chosen.hasCdmAccountDetailsImage === false;
+                return (
+                  <p style={{ fontSize:11,color: noImage ? T.danger : T.textMuted,margin:'0 0 12px',fontWeight: noImage ? 700 : 400 }}>
+                    {!chosen
+                      ? "The merchant receives the chosen account's CDM Account Details Image — nothing is uploaded or typed here."
+                      : noImage
+                        ? `No CDM Account Details Image is uploaded for ${chosen.referenceNumber}, so the merchant will receive no account details at all. Upload one in Account Management → View → CDM Account Details Image. The ordinary Account Details Image is NOT used for a CDM deposit.`
+                        : `The merchant receives ${chosen.referenceNumber}'s CDM Account Details Image.`}
+                  </p>
+                );
+              })()}
               <div style={{ display:'flex',gap:10 }}>
                 {/* For CDM the button is held back when the figures on screen already say the
                     server will refuse: over the remaining capacity, or no limit configured at all.
