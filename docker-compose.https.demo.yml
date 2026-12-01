@@ -64,6 +64,28 @@ services:
     depends_on:
       - backend
 
+  # ── Secure Payment player portal (served at demo-secure.win365jackpot.com via Caddy) ──
+  # The unauthenticated, Clari5Pay-hosted payment page a player opens from a secure link. Same
+  # codebase + nginx as the role portals (so /api is proxied same-origin — required for the
+  # HttpOnly SameSite=Strict device cookie). The feature stays inert until the DEMO backend's
+  # .env sets SECURE_LINKS_ENABLED=true and SECURE_LINK_BASE_URL=https://demo-secure.win365jackpot.com.
+  frontend-pay:                      # demo-secure.win365jackpot.com
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: ""
+        VITE_PORTAL: "pay"
+        VITE_SECURE_LINKS: "true"
+        VITE_APP_ENV: "demo"
+        VITE_MERCHANT_URL: "https://demo-merchant.win365jackpot.com"
+        VITE_ADMIN_URL: "https://demo-admin.win365jackpot.com"
+        VITE_SA_URL: "https://demo-sa.win365jackpot.com"
+    container_name: clari5pay_demo_ui_pay
+    restart: unless-stopped
+    depends_on:
+      - backend
+
   # Customer Support agent portal (served at demo-support.win365jackpot.com via Caddy).
   support:
     build:
@@ -94,6 +116,7 @@ services:
       - frontend-merchant
       - frontend-admin
       - frontend-sa
+      - frontend-pay
       - support
 
 volumes:
