@@ -891,7 +891,7 @@ async def _get_business_tx(tx_id: str, db: AsyncSession, reviewer: User) -> Tran
 def _t(t: Transaction, full: bool = True) -> dict:
     # In list mode (full=False) the heavy base64 image fields are omitted to keep
     # responses small/fast; they're fetched on demand via GET /transactions/{id}.
-    return {
+    out = {
         "id": f"TXN{str(t.id).zfill(3)}",
         "ref": t.ref,
         "type": t.type,
@@ -988,6 +988,20 @@ def _t(t: Transaction, full: bool = True) -> dict:
         "assignedAgentId": t.assigned_agent_id,
         "remarksHistory": (json.loads(t.remarks_history) if t.remarks_history else []),
     }
+    # ── Secure Payment Link rows: hard-redact every receiving-account / proof / UTR field ──
+    # For a SECURE_LINK deposit the receiving account, the player's payment proof and the UTR live
+    # ONLY on the secure-payment session. They must never surface through this shared transaction
+    # serializer — which both the merchant and the Admin's "All Transactions" page read. The Admin's
+    # authoritative view is the dedicated Secure Bank Distribution API (serialize_admin); this
+    # endpoint shows the merchant status only, exactly as the feature requires. `admin_ref` stays on
+    # the row for daily-credit accounting but is never emitted here.
+    if (t.deposit_type or "").upper() == "SECURE_LINK":
+        for _k in ("bank", "accountHolder", "accountNumber", "ifsc", "adminRef", "adminBankDetails",
+                   "adminBankImage", "adminUpiId", "allocationSnapshot", "merchantProof",
+                   "merchantProofs", "merchantRef", "adminProof", "adminProofs", "utr"):
+            out[_k] = None
+        out["hasAdminBankImage"] = False
+    return out
 
 
 # The heavy proof/slip image columns (merchant_proof/merchant_proofs/admin_proof/admin_bank_image)

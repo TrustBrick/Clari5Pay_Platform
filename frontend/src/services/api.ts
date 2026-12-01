@@ -1146,4 +1146,103 @@ export const supportManagementAPI = {
   },
 };
 
+// ─── Secure Payment Links ─────────────────────────────────────────────────────
+// Shapes are intentionally loose (the backend owns them); the player sees bank details, the
+// merchant never does.
+export interface SecureLinkMerchantRow {
+  id: number; ref: string | null; playerReference: string; amount: number; status: string;
+  createdAt: string | null; expiresAt: string | null; openingCount: number; maxOpenings: number;
+  firstAccessAt?: string | null; lastAccessAt?: string | null; proofSubmitted: boolean;
+  link?: string;
+}
+export interface SecureLinkAdminRow extends SecureLinkMerchantRow {
+  merchantName?: string | null; txStatus?: string | null; utr?: string | null;
+  accountRef?: string | null; revokedBy?: string | null; revokeReason?: string | null;
+  verifiedBy?: string | null; verifyRemark?: string | null; deviceBound?: boolean;
+  bankDetails?: Record<string, string>; proofs?: string[];
+  revokedAt?: string | null; verifiedAt?: string | null; proofSubmittedAt?: string | null;
+}
+export interface SecureActivity {
+  id: number; eventType: string; label: string; openingNumber: number | null; success: boolean;
+  ip: string | null; device: Record<string, string>; detail: string | null; at: string | null;
+}
+export interface SecureEligibleAccount {
+  accountRef: string; bankName: string; accountName: string; accountNumberMasked: string;
+  ifsc: string; status: string; remainingCredit: number; eligible: boolean; reason: string;
+}
+
+// Merchant + Admin calls go through the authenticated `api` instance.
+export const securePaymentsAPI = {
+  create: async (playerReference: string, amount: number): Promise<SecureLinkMerchantRow> => {
+    const res = await api.post<SecureLinkMerchantRow>('/api/secure-payments/create', { playerReference, amount });
+    return res.data;
+  },
+  mine: async (): Promise<SecureLinkMerchantRow[]> => {
+    const res = await api.get<SecureLinkMerchantRow[]>('/api/secure-payments/mine');
+    return res.data;
+  },
+  adminList: async (): Promise<SecureLinkAdminRow[]> => {
+    const res = await api.get<SecureLinkAdminRow[]>('/api/admin/secure-payments');
+    return res.data;
+  },
+  adminDetail: async (id: number): Promise<SecureLinkAdminRow> => {
+    const res = await api.get<SecureLinkAdminRow>(`/api/admin/secure-payments/${id}`);
+    return res.data;
+  },
+  adminActivity: async (id: number): Promise<SecureActivity[]> => {
+    const res = await api.get<SecureActivity[]>(`/api/admin/secure-payments/${id}/activity`);
+    return res.data;
+  },
+  eligibleAccounts: async (id: number): Promise<SecureEligibleAccount[]> => {
+    const res = await api.get<SecureEligibleAccount[]>(`/api/admin/secure-payments/${id}/eligible-accounts`);
+    return res.data;
+  },
+  selectAccount: async (id: number, accountRef: string): Promise<SecureLinkAdminRow> => {
+    const res = await api.post<SecureLinkAdminRow>(`/api/admin/secure-payments/${id}/select-account`, { accountRef });
+    return res.data;
+  },
+  replace: async (id: number, accountRef: string, reason: string): Promise<SecureLinkAdminRow> => {
+    const res = await api.post<SecureLinkAdminRow>(`/api/admin/secure-payments/${id}/replace`, { accountRef, reason });
+    return res.data;
+  },
+  revoke: async (id: number, reason: string): Promise<SecureLinkAdminRow> => {
+    const res = await api.post<SecureLinkAdminRow>(`/api/admin/secure-payments/${id}/revoke`, { reason });
+    return res.data;
+  },
+  verify: async (id: number, decision: 'approve' | 'reject', remark: string): Promise<SecureLinkAdminRow> => {
+    const res = await api.post<SecureLinkAdminRow>(`/api/admin/secure-payments/${id}/verify`, { decision, remark });
+    return res.data;
+  },
+};
+
+// ─── Player (unauthenticated) hosted-page client ───────────────────────────────
+// A dedicated axios instance with `withCredentials` so the HttpOnly device cookie set on activate
+// is sent back on details/submit. NO bearer token is attached (there is no player login).
+export interface SecureBankDetails {
+  ref: string; playerReference: string; amount: number;
+  bankName: string; accountName: string; accountNumber: string; ifsc: string;
+  branch: string; accountType: string; csrfToken: string;
+}
+const playerClient = axios.create({ baseURL: BASE_URL, withCredentials: true });
+export const securePaymentsPublicAPI = {
+  validate: async (token: string) => {
+    const res = await playerClient.get(`/api/secure-payments/validate/${encodeURIComponent(token)}`);
+    return res.data as { playerReference: string; amount: number; status: string; expiresAt: string;
+      openingCount: number; maxOpenings: number; alreadyBound: boolean; proofSubmitted: boolean };
+  },
+  activate: async (token: string) => {
+    const res = await playerClient.post('/api/secure-payments/activate', { token });
+    return res.data as { openingNumber: number; maxOpenings: number; refreshed: boolean; csrfToken: string; status: string };
+  },
+  details: async (token: string): Promise<SecureBankDetails> => {
+    const res = await playerClient.get('/api/secure-payments/details', { params: { token } });
+    return res.data as SecureBankDetails;
+  },
+  submitProof: async (token: string, csrfToken: string, utr: string, proofs: string[]) => {
+    const res = await playerClient.post('/api/secure-payments/submit-proof', { utr, proofs },
+      { params: { token }, headers: { 'X-CSRF-Token': csrfToken } });
+    return res.data as { ok: boolean; status: string };
+  },
+};
+
 export default api;

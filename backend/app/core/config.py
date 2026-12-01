@@ -72,6 +72,26 @@ class Settings(BaseSettings):
     # without a code change. Does NOT affect the Agent module (separately demo-gated).
     SEND_TO_APPROVAL_ENABLED: bool = True
 
+    # ── Secure Payment Links (player-facing bank-detail distribution) ──
+    # A merchant raises a deposit and gets back only a Clari5Pay-hosted link; the PLAYER opens it
+    # on a Clari5Pay domain, is shown the receiving bank details (device-bound, max N openings,
+    # TTL-minute validity), submits a UTR + screenshot, and an Admin manually verifies. The
+    # merchant never sees bank details, proof images or tokens. OFF by default so deploying this
+    # code changes NOTHING until an operator opts in (mirrors STORAGE_BACKEND / archive). When
+    # disabled the create + player endpoints return a clean 404 and the portal nav items hide.
+    SECURE_LINKS_ENABLED: bool = False
+    # Public base URL the player link is built on, e.g. "https://secure.clari5pay.in". When empty
+    # the link is returned as a relative "/pay/{token}" path (useful in local/dev).
+    SECURE_LINK_BASE_URL: str = ""
+    SECURE_LINK_TTL_MINUTES: int = 15          # link validity from creation
+    SECURE_LINK_MAX_OPENINGS: int = 3          # successful payment-page accesses before block
+    # Refresh-debounce: a re-activation from the SAME bound device within this many seconds is a
+    # page refresh, not a new opening, so it does not consume the opening limit.
+    SECURE_LINK_REFRESH_GRACE_SECONDS: int = 45
+    # Set the device-binding / CSRF cookies with the Secure flag (HTTPS-only). Keep true in every
+    # real deployment; a local HTTP dev box may set it false so the cookie is accepted over http.
+    SECURE_COOKIE_SECURE: bool = True
+
     # ── Rate limits for sensitive / costly endpoints (max requests per 60-second window) ──
     # Per authenticated user (see app/core/ratelimit.rate_limit_user). Env-tunable so a stack can
     # be adjusted without a code change. Defaults sit well ABOVE normal interactive use so genuine
@@ -214,6 +234,11 @@ class Settings(BaseSettings):
     @property
     def is_demo(self) -> bool:
         return self.ENVIRONMENT == "demo"
+
+    @property
+    def secure_links_enabled(self) -> bool:
+        """Secure Payment Links feature is turned on for this stack."""
+        return bool(self.SECURE_LINKS_ENABLED)
 
     @property
     def kyc_configured(self) -> bool:

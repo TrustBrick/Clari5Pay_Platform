@@ -13,8 +13,8 @@ import { TxExportButton } from '../components/TxExport';
 import TxSearchFilters from '../components/TxSearchFilters';
 import { IS_DEMO, SEND_TO_APPROVAL_ENABLED } from '../utils/portal';
 import { AgentAssignmentPanel } from './AgentPages';
-import { transactionAPI, supportAPI, supportWsUrl, userAPI, bankAccountAPI, newsAPI, fetchAllPages, notificationAPI } from '../services/api';
-import type { TxQuery, TxPagedQuery, MemberGroup, Paged } from '../services/api';
+import { transactionAPI, supportAPI, supportWsUrl, userAPI, bankAccountAPI, newsAPI, fetchAllPages, notificationAPI, securePaymentsAPI } from '../services/api';
+import type { TxQuery, TxPagedQuery, MemberGroup, Paged, SecureLinkMerchantRow } from '../services/api';
 import { usePoll, useDebouncedValue } from '../utils/usePoll';
 import { useToast } from '../context/ToastContext';
 import { useAuth } from '../context/AuthContext';
@@ -3430,6 +3430,118 @@ export const NotificationsPage: React.FC<{ user: User }> = () => {
         </div>
         <Pager page={page} pageSize={pageSize} total={total} totalPages={totalPages}
           onPage={setPage} onPageSize={(n) => { setPageSize(n); setPage(1); }} loading={loading} fullControls />
+      </Card>
+    </div>
+  );
+};
+
+
+// ─── Secure Payment Links (merchant) ──────────────────────────────────────────
+// The merchant creates a deposit and shares a Clari5Pay-hosted link; the PLAYER opens it and is
+// shown the bank details. THIS PAGE NEVER RECEIVES OR RENDERS BANK DETAILS — only link status and
+// access tracking. The backend's merchant serializer omits bank details, proofs, UTR and tokens.
+const SECURE_STATUS_TONE: Record<string, string> = {
+  PENDING_ACCOUNT: T.textMuted, ACTIVE: T.blue, PROOF_SUBMITTED: T.warning, COMPLETED: T.success,
+  REJECTED: T.danger, EXPIRED: T.textMuted, REVOKED: T.danger,
+};
+const secureStatusLabel = (s: string) =>
+  ({ PENDING_ACCOUNT: 'Awaiting account', ACTIVE: 'Active', PROOF_SUBMITTED: 'Proof submitted',
+     COMPLETED: 'Completed', REJECTED: 'Rejected', EXPIRED: 'Expired', REVOKED: 'Revoked' } as Record<string, string>)[s] || s;
+
+export const SecureLinksPage: React.FC<{ user: User; onNavigate?: (k: string) => void }> = () => {
+  const { showToast } = useToast();
+  const [rows, setRows] = useState<SecureLinkMerchantRow[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [player, setPlayer] = useState('');
+  const [amount, setAmount] = useState('');
+  const [creating, setCreating] = useState(false);
+
+  const reload = useCallback(async () => {
+    try { setRows(await securePaymentsAPI.mine()); } catch { /* ignore */ } finally { setLoading(false); }
+  }, []);
+  useEffect(() => { reload(); }, [reload]);
+  usePoll(() => { if (!creating) reload(); });
+
+  const create = async () => {
+    const amt = Number(amount);
+    if (!player.trim()) { showToast('Enter a player reference', 'error'); return; }
+    if (!amt || amt < 1) { showToast('Enter a valid amount', 'error'); return; }
+    setCreating(true);
+    try {
+      await securePaymentsAPI.create(player.trim(), amt);
+      setPlayer(''); setAmount('');
+      await reload();
+      showToast('Request created — an admin will select the receiving account and generate the link.', 'success');
+    } catch (e: any) {
+      showToast(e?.response?.data?.detail || 'Could not create the request', 'error');
+    } finally { setCreating(false); }
+  };
+
+  return (
+    <div style={{ display: 'grid', gap: 20 }}>
+      <Card style={{ padding: 22 }}>
+        <h3 style={{ fontSize: 16, marginBottom: 4 }}>Create a secure payment link</h3>
+        <p style={{ color: T.textMuted, fontSize: 13, marginBottom: 16 }}>
+          Enter the player reference and amount. An admin then selects the receiving account and
+          generates a secure link, which appears below for you to copy and share with the player.
+          The bank account is never exposed to you.
+        </p>
+        <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'flex-end' }}>
+          <div style={{ flex: '1 1 200px' }}>
+            <Input label="Player reference" value={player} onChange={(e) => setPlayer(e.target.value)}
+              placeholder="e.g. Player123" />
+          </div>
+          <div style={{ flex: '1 1 160px' }}>
+            <Input label="Amount (₹)" value={amount} onChange={(e) => setAmount(e.target.value.replace(/[^\d.]/g, ''))}
+              inputMode="decimal" placeholder="5000" />
+          </div>
+          <Btn onClick={create} disabled={creating} style={{ marginBottom: 16 }}>
+            {creating ? 'Submitting…' : 'Create Request'}
+          </Btn>
+        </div>
+      </Card>
+
+      <Card style={{ padding: 0, overflow: 'hidden' }}>
+        <div style={{ padding: '16px 18px', borderBottom: `1px solid ${T.border}` }}>
+          <h3 style={{ fontSize: 15 }}>My payment links</h3>
+        </div>
+        {loading ? <LoadingScreen label="Loading links…" /> : rows.length === 0 ? (
+          <div style={{ padding: 40, textAlign: 'center', color: T.textMuted }}>No secure payment links yet.</div>
+        ) : (
+          <div style={{ overflowX: 'auto' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
+              <thead>
+                <tr style={{ textAlign: 'left', color: T.textMuted }}>
+                  {['Reference', 'Player', 'Amount', 'Created', 'Expires', 'Openings', 'Proof', 'Status', 'Link'].map((h) => (
+                    <th key={h} style={{ padding: '10px 14px', fontWeight: 600, whiteSpace: 'nowrap' }}>{h}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((r) => (
+                  <tr key={r.id} style={{ borderTop: `1px solid ${T.border}` }}>
+                    <td style={{ padding: '10px 14px', fontWeight: 700 }}>{r.ref || '—'}</td>
+                    <td style={{ padding: '10px 14px' }}>{r.playerReference}</td>
+                    <td style={{ padding: '10px 14px' }}>{fmt(r.amount)}</td>
+                    <td style={{ padding: '10px 14px', whiteSpace: 'nowrap' }}>{formatDateTime(r.createdAt)}</td>
+                    <td style={{ padding: '10px 14px', whiteSpace: 'nowrap' }}>{formatDateTime(r.expiresAt)}</td>
+                    <td style={{ padding: '10px 14px' }}>{r.openingCount}/{r.maxOpenings}</td>
+                    <td style={{ padding: '10px 14px' }}>{r.proofSubmitted ? '✓' : '—'}</td>
+                    <td style={{ padding: '10px 14px' }}>
+                      <span style={{ fontWeight: 700, color: SECURE_STATUS_TONE[r.status] || T.textMuted }}>
+                        {secureStatusLabel(r.status)}
+                      </span>
+                    </td>
+                    <td style={{ padding: '10px 14px', whiteSpace: 'nowrap' }}>
+                      {r.link ? <CopyButton value={r.link} label="Copy Link" stop />
+                        : <span style={{ color: T.textMuted }}>—</span>}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </Card>
     </div>
   );
