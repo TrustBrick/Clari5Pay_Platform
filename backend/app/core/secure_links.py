@@ -20,7 +20,15 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import secrets
+from typing import Optional
+
+from cryptography.fernet import Fernet, InvalidToken
+
+from app.core.config import settings
+
+logger = logging.getLogger(__name__)
 
 # 32 bytes → 256 bits of entropy, URL-safe base64 (~43 chars). Comfortably above the spec's
 # "at least 256 bits" for the link token.
@@ -57,3 +65,73 @@ def constant_time_eq(a: str | None, b: str | None) -> bool:
     if not a or not b:
         return False
     return hmac.compare_digest(str(a), str(b))
+
+
+# ── Recoverable-token encryption (authenticated, at-rest) ────────────────────────────────────────
+# The SHA-256 ``token_hash`` is and stays the authoritative lookup key. Separately, the session
+# keeps a RECOVERABLE copy of the raw token so an authorized merchant/Admin can re-copy the payment
+# URL. That copy must not sit in the database in the clear. It is sealed here with Fernet
+# (authenticated encryption: AES-128-CBC + HMAC-SHA256) under a key supplied via the environment
+# (``SECURE_LINK_ENC_KEY``) and never stored in PostgreSQL. Raw tokens and ciphertext are never
+# logged. A legacy plaintext row (written before this change, or in a keyless dev/test environment)
+# carries no prefix and is read back verbatim — no destructive migration is required.
+_ENC_PREFIX = "enc:v1:"
+
+
+def _fernet() -> Optional[Fernet]:
+    """Build the Fernet cipher from the configured key, or None when no (or a malformed) key is set.
+    Read at call time so a rotated key / test monkeypatch takes effect without a restart."""
+    key = (settings.SECURE_LINK_ENC_KEY or "").strip()
+    if not key:
+        return None
+    try:
+        return Fernet(key.encode("utf-8"))
+    except (ValueError, TypeError):
+        # A malformed key is a configuration error, not a per-request failure: log WITHOUT the key
+        # and let callers treat encryption as unavailable.
+        logger.error("SECURE_LINK_ENC_KEY is set but is not a valid Fernet key; "
+                     "recoverable link tokens cannot be sealed/opened.")
+        return None
+
+
+def encryption_available() -> bool:
+    """True when a usable encryption key is configured (recoverable tokens are sealed at rest)."""
+    return _fernet() is not None
+
+
+def encrypt_token(raw: str) -> str:
+    """Return the value to STORE for a raw link token.
+
+    With a key configured the token is sealed with authenticated encryption and ``_ENC_PREFIX``-
+    tagged. With no key it is returned unchanged (legacy/dev behaviour) — a real deployment that
+    enables the feature MUST set the key (enforced at startup for protected environments), so no new
+    plaintext token is written there. The raw token is never logged."""
+    f = _fernet()
+    if f is None or not raw:
+        return raw
+    return _ENC_PREFIX + f.encrypt(raw.encode("utf-8")).decode("ascii")
+
+
+def decrypt_token(stored: Optional[str]) -> Optional[str]:
+    """Recover the raw link token from its stored form, for an AUTHORIZED merchant/Admin path only.
+
+    Returns None for an empty value. An un-prefixed value is a legacy plaintext row and is returned
+    verbatim (back-compat). A prefixed value is Fernet-decrypted; on a missing/incorrect key or
+    invalid/forged ciphertext this returns None — it never raises to the caller and never
+    regenerates a token (a dead recoverable copy surfaces as "no link", prompting an Admin reissue).
+    Ciphertext and raw tokens are never logged."""
+    if not stored:
+        return None
+    if not stored.startswith(_ENC_PREFIX):
+        return stored  # legacy plaintext row — no destructive migration
+    f = _fernet()
+    if f is None:
+        logger.warning("A sealed secure-link token was read but SECURE_LINK_ENC_KEY is unavailable; "
+                       "the link cannot be recovered until the correct key is restored.")
+        return None
+    try:
+        return f.decrypt(stored[len(_ENC_PREFIX):].encode("ascii")).decode("utf-8")
+    except (InvalidToken, ValueError, TypeError):
+        logger.warning("A sealed secure-link token failed authenticated decryption "
+                       "(wrong key or tampered ciphertext); recovery refused.")
+        return None

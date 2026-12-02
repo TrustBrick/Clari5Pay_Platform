@@ -91,6 +91,16 @@ class Settings(BaseSettings):
     # Set the device-binding / CSRF cookies with the Secure flag (HTTPS-only). Keep true in every
     # real deployment; a local HTTP dev box may set it false so the cookie is accepted over http.
     SECURE_COOKIE_SECURE: bool = True
+    # Authenticated-encryption key (Fernet — urlsafe-base64, 32 bytes) that seals the RECOVERABLE
+    # link token stored on the session so an authorized merchant/Admin can re-copy the payment URL.
+    # The SHA-256 token_hash remains the authoritative lookup key; this key only protects the
+    # recoverable copy AT REST. Kept OUT of PostgreSQL and supplied via the environment exactly like
+    # SECRET_KEY / DB_PASSWORD. Empty -> tokens are stored as before (plaintext) so local dev and the
+    # test suite work with no key; a real deployment that turns SECURE_LINKS_ENABLED on MUST set it
+    # (enforced for protected environments in validate_security_config). Never returned by any API.
+    # Generate one with:
+    #   python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+    SECURE_LINK_ENC_KEY: str = ""
 
     # ── Rate limits for sensitive / costly endpoints (max requests per 60-second window) ──
     # Per authenticated user (see app/core/ratelimit.rate_limit_user). Env-tunable so a stack can
@@ -320,4 +330,15 @@ def validate_security_config(s: "Settings" = settings) -> None:
         raise InsecureConfigurationError(
             f"SECRET_KEY is too short for the '{env}' environment "
             f"(minimum {MIN_SECRET_KEY_LENGTH} characters)."
+        )
+    # Secure Payment Links: when the feature is ON in a protected environment, the recoverable link
+    # token must be sealed at rest — refuse to start without the encryption key rather than silently
+    # fall back to storing tokens in plaintext. Validated here (startup), never at import, so the
+    # test suite and local dev (feature off / unprotected env) are unaffected.
+    if s.secure_links_enabled and not (s.SECURE_LINK_ENC_KEY or "").strip():
+        raise InsecureConfigurationError(
+            f"SECURE_LINKS_ENABLED is true in the '{env}' environment but SECURE_LINK_ENC_KEY is "
+            "not set. Generate one with `python -c \"from cryptography.fernet import Fernet; "
+            "print(Fernet.generate_key().decode())\"` and set it via the environment so recoverable "
+            "link tokens are encrypted at rest."
         )

@@ -288,7 +288,8 @@ async def select_account(
     session.account_ref = account.reference_number
     session.account_snapshot = json.dumps(_snapshot(account))
     session.token_hash = sl.hash_value(raw_token)
-    session.link_token = raw_token
+    # Store the recoverable copy SEALED at rest; the hash above stays the authoritative lookup key.
+    session.link_token = sl.encrypt_token(raw_token)
     session.status = ACTIVE
     session.created_at = datetime.utcnow()
     session.expires_at = datetime.utcnow() + timedelta(minutes=ttl_minutes)
@@ -656,11 +657,17 @@ def serialize_public(session: SecurePaymentSession) -> dict:
 
 
 def _link(session: SecurePaymentSession) -> Optional[str]:
-    """The player URL, built from the stored raw token. None while PENDING_ACCOUNT (no link yet)."""
+    """The player URL, rebuilt by decrypting the recoverable token. None while PENDING_ACCOUNT (no
+    token yet) AND when the sealed copy cannot be opened (missing/rotated key or tampered ciphertext)
+    — in that case the merchant/Admin sees no link and an Admin must reissue; a token is NEVER
+    silently regenerated here (the lookup hash and device binding would no longer match)."""
     if not session.link_token:
         return None
+    raw = sl.decrypt_token(session.link_token)
+    if not raw:
+        return None
     base = (settings.SECURE_LINK_BASE_URL or "").rstrip("/")
-    return f"{base}/pay/{session.link_token}"
+    return f"{base}/pay/{raw}"
 
 
 def serialize_merchant(session: SecurePaymentSession, tx: Optional[Transaction]) -> dict:

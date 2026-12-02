@@ -162,6 +162,42 @@ async def test_admin_selects_eligible_account_generates_link(db):
 
 
 @pytest.mark.asyncio
+async def test_link_token_sealed_at_rest_and_recovered_for_url(db, monkeypatch):
+    """With an encryption key configured, the stored recoverable token is SEALED (not the raw token),
+    yet the merchant/Admin URL still rebuilds the raw token via authorized decryption."""
+    from cryptography.fernet import Fernet
+    from app.core.config import settings
+    monkeypatch.setattr(settings, "SECURE_LINK_ENC_KEY", Fernet.generate_key().decode())
+    monkeypatch.setattr(settings, "SECURE_LINK_BASE_URL", "https://demo-secure.win365jackpot.com")
+    merchant = await _merchant(db); admin = await _admin(db); await _account(db, "ACC1")
+    gen = await _generate(db, merchant, admin)
+    # Stored form is ciphertext (tagged), never the raw token.
+    assert gen.session.link_token.startswith("enc:v1:")
+    assert gen.raw_token not in gen.session.link_token
+    # Lookup still works off the hash, and the rebuilt URL carries the raw bearer token.
+    view = svc.serialize_merchant(gen.session, gen.transaction)
+    assert view["link"].endswith(gen.raw_token)
+    assert view["link"].startswith("https://demo-secure.win365jackpot.com/pay/")
+
+
+@pytest.mark.asyncio
+async def test_unrecoverable_token_yields_no_link_and_never_regenerates(db, monkeypatch):
+    """A sealed token that cannot be opened (key rotated away / tampered) surfaces as NO link — the
+    service must not silently mint a replacement (hash + device binding would then not match)."""
+    from cryptography.fernet import Fernet
+    from app.core.config import settings
+    monkeypatch.setattr(settings, "SECURE_LINK_ENC_KEY", Fernet.generate_key().decode())
+    merchant = await _merchant(db); admin = await _admin(db); await _account(db, "ACC1")
+    gen = await _generate(db, merchant, admin)
+    sealed, hash_before = gen.session.link_token, gen.session.token_hash
+    # Rotate the key away from the one that sealed this token.
+    monkeypatch.setattr(settings, "SECURE_LINK_ENC_KEY", Fernet.generate_key().decode())
+    assert svc.serialize_merchant(gen.session, gen.transaction)["link"] is None
+    # Nothing was regenerated: the sealed copy and the lookup hash are unchanged.
+    assert gen.session.link_token == sealed and gen.session.token_hash == hash_before
+
+
+@pytest.mark.asyncio
 async def test_inactive_account_cannot_be_selected(db):
     merchant = await _merchant(db); admin = await _admin(db)
     await _account(db, "ACC1", status="INACTIVE")
