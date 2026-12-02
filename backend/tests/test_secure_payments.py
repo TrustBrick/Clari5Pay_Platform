@@ -91,7 +91,11 @@ async def _account(db, ref="ACC1", credit=500000.0, status="ACTIVE"):
         reference_number=ref, account_name="Receiving Co", account_number=f"AC{ref}0099",
         ifsc_code="HDFC0001234", bank_name="HDFC Bank", branch="Mumbai",
         account_type=AccountType.CURRENT, status=status, created_date=date.today(),
-        created_time="10:00:00", highest_credit=credit, highest_debit=50000.0)
+        created_time="10:00:00", highest_credit=credit, highest_debit=50000.0,
+        # Demo limit model (2026-09-23): highest_* are PER-TRANSACTION caps; the cumulative daily
+        # ceilings live in bank_daily_*_limit, which the allocation engine (and the secure-payment
+        # account selection that defers to it) checks. Set them so the account is eligible on demo.
+        bank_daily_credit_limit=credit, bank_daily_debit_limit=50000.0)
     db.add(acc); await db.flush(); return acc
 
 
@@ -573,7 +577,7 @@ async def test_normal_deposit_still_works(db):
     merchant = await _merchant(db)
     await _account(db)
     out = await txr.create_deposit(
-        DepositCreate(amount=1000.0, depositType="BANK", memberName="M", memberId="MBR9",
+        DepositCreate(amount=1000.0, depositType="UPI", memberName="M", memberId="MBR9",
                       accountType="Current Account", accountNumber="123", ifsc="HDFC0001234",
                       bankName="HDFC Bank", accountHolder="M"),
         db, merchant)
