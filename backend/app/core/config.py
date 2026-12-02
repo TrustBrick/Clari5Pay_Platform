@@ -102,6 +102,16 @@ class Settings(BaseSettings):
     #   python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
     SECURE_LINK_ENC_KEY: str = ""
 
+    # ── Merchant bank-detail redaction (legacy deposit flow) ──
+    # When true, the shared transaction serializer strips receiving-bank details, bank images,
+    # admin UPI/reference, allocation snapshot, the player/deposit UTR and the admin-attached account
+    # image from every MERCHANT-role response (owning merchants AND Supervisor/Manager oversight);
+    # Admin and Super Admin keep full access, and the merchant's OWN uploaded proof/reference is
+    # preserved. Scoped to deposit rows so merchant withdrawal/settlement payout views are untouched.
+    # OFF by default so nothing changes until the Secure Payment Links workflow has replaced the
+    # legacy account-image delivery. Server-side authorization control — never a frontend-only toggle.
+    MERCHANT_BANK_REDACTION: bool = False
+
     # ── Rate limits for sensitive / costly endpoints (max requests per 60-second window) ──
     # Per authenticated user (see app/core/ratelimit.rate_limit_user). Env-tunable so a stack can
     # be adjusted without a code change. Defaults sit well ABOVE normal interactive use so genuine
