@@ -65,3 +65,14 @@ demo-support.win365jackpot.com {
 		import realclientip
 	}
 }
+
+# Secure Payment player page (Clari5Pay-hosted). The player opens /pay/{token} here; this origin
+# also proxies /api same-origin (via the container's nginx) so the HttpOnly SameSite=Strict device
+# cookie set on activation is returned on the follow-up details/submit requests.
+demo-secure.win365jackpot.com {
+	import hardening
+	encode zstd gzip
+	reverse_proxy frontend-pay:3000 {
+		import realclientip
+	}
+}

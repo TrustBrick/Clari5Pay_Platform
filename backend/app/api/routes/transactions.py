@@ -966,10 +966,10 @@ def _workflow_status(status: TxStatus) -> TxStatus:
     return TxStatus.ACCOUNT_REQUESTED if status == TxStatus.NO_ELIGIBLE_ACCOUNT else status
 
 
-def _t(t: Transaction, full: bool = True) -> dict:
+def _t(t: Transaction, full: bool = True, *, redact_bank: bool = False) -> dict:
     # In list mode (full=False) the heavy base64 image fields are omitted to keep
     # responses small/fast; they're fetched on demand via GET /transactions/{id}.
-    return {
+    out = {
         "id": f"TXN{str(t.id).zfill(3)}",
         "ref": t.ref,
         "type": t.type,
@@ -1082,6 +1082,70 @@ def _t(t: Transaction, full: bool = True) -> dict:
         "assignedAgentId": t.assigned_agent_id,
         "remarksHistory": (json.loads(t.remarks_history) if t.remarks_history else []),
     }
+    # ── Secure Payment Link rows: hard-redact every receiving-account / proof / UTR field ──
+    # For a SECURE_LINK deposit the receiving account, the player's payment proof and the UTR live
+    # ONLY on the secure-payment session. They must never surface through this shared transaction
+    # serializer — which both the merchant and the Admin's "All Transactions" page read. The Admin's
+    # authoritative view is the dedicated Secure Bank Distribution API (serialize_admin); this
+    # endpoint shows the merchant status only, exactly as the feature requires. `admin_ref` stays on
+    # the row for daily-credit accounting but is never emitted here.
+    if (t.deposit_type or "").upper() == "SECURE_LINK":
+        for _k in ("bank", "accountHolder", "accountNumber", "ifsc", "adminRef", "adminBankDetails",
+                   "adminBankImage", "adminUpiId", "allocationSnapshot", "merchantProof",
+                   "merchantProofs", "merchantRef", "adminProof", "adminProofs", "utr", "adminUtr"):
+            out[_k] = None
+        out["hasAdminBankImage"] = False
+    # ── Merchant bank-detail redaction (MERCHANT_BANK_REDACTION) — legacy deposit flow ──
+    # Policy: a MERCHANT (owner OR Supervisor/Manager oversight) must never receive the RECEIVING
+    # bank account the Admin assigned for a deposit — its details card, its image, the receiving
+    # UPI/reference, the allocation snapshot, the Admin-attached bank-details image, or the Admin's
+    # CDM verification record (which names the receiving account/credit ref). Applied SERVER-SIDE
+    # here (never trusted to the React layer) and scoped to DEPOSIT rows.
+    #
+    # Redacted (DEPOSIT only), because each is RECEIVING-account or ADMIN-VERIFICATION data:
+    #   * adminRef / adminBankDetails / adminBankImage / adminUpiId / allocationSnapshot — the
+    #     Admin-assigned receiving account and its image.
+    #   * adminProof / adminProofs — the Admin-attached bank-details image / verification proof.
+    #   * cdmVerification — the Admin's CDM verification record (names the receiving account/credit ref).
+    #   * adminUtr — the Admin's deposit-verification UTR (bank-credit reference the Admin records at
+    #     Mark-Deposited). It is Admin verification data; a merchant must never see it ON A DEPOSIT.
+    #     Deposit-scoped, so a withdrawal/settlement's adminUtr (the payout UTR the merchant is
+    #     entitled to as proof of payment) is untouched.
+    #
+    # Deliberately NOT redacted, because these are NOT receiving/admin data:
+    #   * bank / accountHolder / accountNumber / ifsc / accountType* / accountProfile / senderUpiId
+    #     — on a deposit these are the MEMBER/sender account the merchant themselves submitted at
+    #     creation (see POST /deposit); account-submit never writes them. Hiding the merchant's own
+    #     input is neither required by the policy nor desirable.
+    #   * merchantProof(s) / merchantRef — the merchant's OWN uploaded payment slip/reference.
+    #   * utr — the merchant's OWN payment reference, supplied at POST /deposit. The PLAYER's secure-
+    #     link UTR is never written to the transaction row (it lives on the secure-payment session,
+    #     Admin-only via serialize_admin), so there is no player UTR here to leak.
+    #   * paymentLink — the Card gateway link the merchant needs to collect payment.
+    # (A SECURE_LINK deposit is already fully redacted above, regardless of this flag; and a
+    # merchant's withdrawal/settlement payout view is untouched because this is DEPOSIT-scoped.)
+    # `redact_bank` is set by the caller only for a merchant-role viewer; Admin/Super Admin get full
+    # data.
+    if redact_bank and (getattr(t.type, "value", str(t.type)) or "").upper().startswith("DEPOSIT"):
+        for _k in ("adminRef", "adminBankDetails", "adminBankImage", "adminUpiId",
+                   "adminProof", "adminProofs", "allocationSnapshot", "cdmVerification", "adminUtr"):
+            out[_k] = None
+        out["hasAdminBankImage"] = False
+    return out
+
+
+# Set by the merchant-reachable endpoints: redact receiving-bank data for a merchant-role viewer
+# when the feature flag is on. Admin / Super Admin always receive full details.
+def _redact_bank_for(user: User) -> bool:
+    return bool(settings.MERCHANT_BANK_REDACTION) and user.role == UserRole.MERCHANT
+
+
+def _tx_for(tx: Transaction, user: User, *, full: bool = True) -> dict:
+    """Serialize a single transaction for the RESPONSE a given user receives, applying the
+    MERCHANT_BANK_REDACTION policy (no-op for Admin/Super Admin and for non-deposit rows). Used by
+    every merchant-reachable mutation endpoint so a merchant never gets the receiving account back
+    in a 200 payload."""
+    return _t(tx, full=full, redact_bank=_redact_bank_for(user))
 
 
 # The heavy proof/slip image columns (merchant_proof/merchant_proofs/admin_proof/admin_bank_image)
@@ -1143,7 +1207,8 @@ def _resolve_proofs_archive_aware(raw: str | None, archived: dict[str, int], tx_
     return [p for p in resolved if p] or None
 
 
-async def _with_payout_legs(db: AsyncSession, tx: Transaction, *, unmask: bool = False) -> dict:
+async def _with_payout_legs(db: AsyncSession, tx: Transaction, *, unmask: bool = False,
+                            redact_bank: bool = False) -> dict:
     """``_t(tx)`` plus the withdrawal's payout allocation — which account(s) pay it, and how much.
 
     One extra query, and only for withdrawals: every other type returns the payload it always has.
@@ -1151,7 +1216,7 @@ async def _with_payout_legs(db: AsyncSession, tx: Transaction, *, unmask: bool =
     platform has never exposed a payout account's full number; the Admin's own detail view passes
     ``unmask=True``, which is the same information the Admin already has in Account Management.
     """
-    out = _t(tx)
+    out = _t(tx, redact_bank=redact_bank)
     if not tx.type.value.startswith("WITHDRAWAL"):
         return out
     legs = await walloc.live_legs(db, tx.ref)
@@ -1289,13 +1354,14 @@ async def get_my_transactions(
         search, date_from, date_to, datetime_from, datetime_to, ref=ref, member_id=member_id,
     ).order_by(Transaction.created_at.desc())
     result = await db.execute(_paginate(stmt, limit, offset))
-    return [_t(t, full=False) for t in result.scalars().all()]
+    _rb = _redact_bank_for(current_user)
+    return [_t(t, full=False, redact_bank=_rb) for t in result.scalars().all()]
 
 
 @router.get("/all")
 async def get_all_transactions_overseer(
     db: AsyncSession = Depends(get_db),
-    _: User = Depends(get_transactions_overseer),
+    current_user: User = Depends(get_transactions_overseer),
     search: str | None = None,
     ref: str | None = None,
     member_id: str | None = None,
@@ -1318,7 +1384,8 @@ async def get_all_transactions_overseer(
                              datetime_from, datetime_to, ref=ref, member_id=member_id,
                              ).order_by(*_status_priority_order())
     result = await db.execute(_paginate(stmt, limit, offset))
-    return [_t(t, full=False) for t in result.scalars().all()]
+    _rb = _redact_bank_for(current_user)
+    return [_t(t, full=False, redact_bank=_rb) for t in result.scalars().all()]
 
 
 # ─── Server-side paginated envelope (additive — the bare-array endpoints above are
@@ -1408,7 +1475,8 @@ def _apply_paged_filters(stmt, *, search=None, ref=None, member_id=None,
 
 
 async def _paged_response(db: AsyncSession, base_stmt, order_by, page: int | None,
-                          page_size: int | None, *, cursor: str | None = None) -> dict:
+                          page_size: int | None, *, cursor: str | None = None,
+                          redact_bank: bool = False) -> dict:
     """Run COUNT(*) over the filtered set, then fetch one ordered page. The heavy image
     columns are deferred on the model, so neither query drags them across the wire.
 
@@ -1440,7 +1508,7 @@ async def _paged_response(db: AsyncSession, base_stmt, order_by, page: int | Non
     rows = (await db.execute(stmt)).scalars().all()
     total_pages = (total + page_size - 1) // page_size if page_size else 0
     return {
-        "items": [_t(t, full=False) for t in rows],
+        "items": [_t(t, full=False, redact_bank=redact_bank) for t in rows],
         "total": total,
         "page": page,
         "pageSize": page_size,
@@ -1512,7 +1580,8 @@ async def get_my_transactions_paged(
         datetime_to=datetime_to, status=status, type=type,
         amount_min=amount_min, amount_max=amount_max, tx_class=tx_class,
     )
-    return await _paged_response(db, stmt, (Transaction.created_at.desc(),), page, page_size)
+    return await _paged_response(db, stmt, (Transaction.created_at.desc(),), page, page_size,
+                                 redact_bank=_redact_bank_for(current_user))
 
 
 # ─── Merchant member-grouped aggregation (server-side) ───────────────────────────
@@ -1772,13 +1841,14 @@ async def get_my_member_transactions(
         stmt, search=search, date_from=date_from, date_to=date_to,
         datetime_from=datetime_from, datetime_to=datetime_to,
     )
-    return await _paged_response(db, stmt, (Transaction.created_at.desc(),), page, page_size)
+    return await _paged_response(db, stmt, (Transaction.created_at.desc(),), page, page_size,
+                                 redact_bank=_redact_bank_for(current_user))
 
 
 @router.get("/all/paged")
 async def get_all_transactions_overseer_paged(
     db: AsyncSession = Depends(get_db),
-    _: User = Depends(get_transactions_overseer),
+    current_user: User = Depends(get_transactions_overseer),
     search: str | None = None,
     ref: str | None = None,
     member_id: str | None = None,
@@ -1802,7 +1872,8 @@ async def get_all_transactions_overseer_paged(
         datetime_to=datetime_to, status=status, type=type,
         amount_min=amount_min, amount_max=amount_max, tx_class=tx_class,
     )
-    return await _paged_response(db, stmt, _chronological_order(), page, page_size)
+    return await _paged_response(db, stmt, _chronological_order(), page, page_size,
+                                 redact_bank=_redact_bank_for(current_user))
 
 
 def _can_view_tx(tx: Transaction, user: User) -> bool:
@@ -1848,23 +1919,33 @@ async def get_transaction_detail(
     # how much. An Admin sees the account numbers unmasked — the same information Account
     # Management already shows them — and every other viewer, the owning merchant included, sees
     # them masked, which is the platform's existing rule for a payout account.
+    _rb = _redact_bank_for(current_user)
     payload = await _with_payout_legs(
-        db, tx, unmask=current_user.role in (UserRole.ADMIN, UserRole.SUPER_ADMIN))
-    payload.update({k: v for k, v in _t(tx, full=True).items() if k not in payload})
+        db, tx, unmask=current_user.role in (UserRole.ADMIN, UserRole.SUPER_ADMIN), redact_bank=_rb)
+    payload.update({k: v for k, v in _t(tx, full=True, redact_bank=_rb).items() if k not in payload})
     # Re-resolve the image fields so any ARCHIVED object is served through the authorized backend
-    # stream (volume) rather than a presigned S3 URL. Non-archived/legacy values are untouched, so
-    # when nothing is archived (or the feature is off) the payload is byte-for-byte as before.
+    # stream (volume) rather than a presigned S3 URL. Non-archived/legacy values are untouched.
+    # The admin bank image / account-image proof are re-resolved ONLY when they were not redacted —
+    # otherwise this archive-aware path would re-introduce the very image the redaction stripped.
+    _rb_deposit = _rb and (getattr(tx.type, "value", str(tx.type)) or "").upper().startswith("DEPOSIT")
     if archived:
         payload["merchantProof"] = _resolve_archive_aware(tx.merchant_proof, archived, tx_id)
         payload["merchantProofs"] = _resolve_proofs_archive_aware(tx.merchant_proofs, archived, tx_id)
-        payload["adminProof"] = _resolve_archive_aware(tx.admin_proof, archived, tx_id)
-        payload["adminProofs"] = _resolve_proofs_archive_aware(tx.admin_proofs, archived, tx_id)
-        payload["adminBankImage"] = _resolve_archive_aware(tx.admin_bank_image, archived, tx_id)
+        if not _rb_deposit:
+            payload["adminProof"] = _resolve_archive_aware(tx.admin_proof, archived, tx_id)
+            payload["adminProofs"] = _resolve_proofs_archive_aware(tx.admin_proofs, archived, tx_id)
+            payload["adminBankImage"] = _resolve_archive_aware(tx.admin_bank_image, archived, tx_id)
     # The Account Details Image uploaded on the receiving account THIS deposit was routed to,
     # resolved from the deposit's own admin_ref — never copied onto the row, and never looked up by
     # an account the viewer names. The viewer was authorized for this transaction just above, which
     # is the only authorization the image needs: it can only ever be this deposit's own account.
-    payload["accountDetailsImage"] = await account_details_image.for_transaction(db, tx)
+    # Under MERCHANT_BANK_REDACTION this image IS the receiving-bank detail, so it is withheld from a
+    # merchant viewer on a deposit exactly like the Admin bank fields above (same _rb_deposit gate),
+    # returned as None (key preserved) rather than omitted.
+    if _rb_deposit:
+        payload["accountDetailsImage"] = None
+    else:
+        payload["accountDetailsImage"] = await account_details_image.for_transaction(db, tx)
     # The account-details text withheld from every payload (see _t) is the Admin's internal record
     # of the assignment, so an Admin's own detail view carries it. No merchant-side role does —
     # owners, Supervisors and Managers alike receive the image only.
@@ -1976,6 +2057,19 @@ async def get_archived_attachment(
     )).scalar_one_or_none()
     if (row is None or row.source_entity != "transactions" or row.source_id != tx.id
             or row.archive_status != "VERIFIED"):
+        raise HTTPException(status_code=404, detail="Archived file not found")
+
+    # ── Merchant bank-detail redaction (MERCHANT_BANK_REDACTION) ──
+    # When redaction is in force for this merchant viewer and this is a DEPOSIT, the Admin-side
+    # receiving-account images must not be streamable either — otherwise this archived-attachment
+    # route would hand back the very image the serializer redacted. The manifest records which
+    # transaction FIELD each object came from, so the Admin fields (bank-details image + admin
+    # proofs) are refused while the merchant's OWN uploaded proof(s) stay accessible. A 404 (not a
+    # 403) matches the "reveal nothing" convention used above.
+    _ADMIN_DEPOSIT_IMAGE_FIELDS = ("admin_bank_image", "admin_proof", "admin_proofs")
+    if (_redact_bank_for(current_user)
+            and (getattr(tx.type, "value", str(tx.type)) or "").upper().startswith("DEPOSIT")
+            and row.field in _ADMIN_DEPOSIT_IMAGE_FIELDS):
         raise HTTPException(status_code=404, detail="Archived file not found")
 
     data = None
@@ -3652,7 +3746,9 @@ async def create_deposit(
     if tx.approver_name:
         await record_audit(db, "SENT_FOR_APPROVAL", actor=current_user, entity_type="deposit", entity_id=tx.ref, new=tx.approver_name)
     await _refresh_with_images(db, tx)
-    return _t(tx)
+    # A deposit may have just been AUTO-ALLOCATED a receiving account above, so the creator's own
+    # 200 must be redacted too (no-op when MERCHANT_BANK_REDACTION is off).
+    return _tx_for(tx, current_user)
 
 
 @router.post("/withdrawal", dependencies=[Depends(rate_limit_user(settings.RL_WITHDRAWAL_PER_MIN, 60, "tx-withdrawal"))])
@@ -4492,7 +4588,7 @@ async def submit_slip(
         await record_audit(db, "SENT_FOR_APPROVAL", actor=current_user, entity_type=tx.type.value,
                            entity_id=tx.ref, new=tx.approver_name, ip=_client_ip(request))
     await _refresh_with_images(db, tx)
-    return _t(tx)
+    return _tx_for(tx, current_user)
 
 
 @router.post("/{tx_id}/proofs")
@@ -4544,7 +4640,7 @@ async def append_proofs(
     await record_audit(db, "PROOF_UPLOADED", actor=current_user, entity_type=tx.type.value,
                        entity_id=tx.ref, old=target, new=str(count), ip=_client_ip(request))
     await _refresh_with_images(db, tx)
-    return _t(tx)
+    return _tx_for(tx, current_user)
 
 
 def _settlement_needs_utr(tx: Transaction) -> bool:
@@ -5174,7 +5270,7 @@ async def cancel_transaction(
     await record_audit(db, "CANCELLED", actor=current_user, entity_type=tx.type.value, entity_id=tx.ref,
                        new="CANCELLED", reason=reason)
     await _refresh_with_images(db, tx)
-    return _t(tx)
+    return _tx_for(tx, current_user)
 
 
 @router.post("/{tx_id}/regenerate-qr")
@@ -5195,7 +5291,7 @@ async def regenerate_qr(
     await log_event(db, "QR_REGENERATED", f"{tx.ref}: QR code regenerated by {tx.merchant_name}", actor=current_user)
     await record_audit(db, "QR_REGENERATED", actor=current_user, entity_type=tx.type.value, entity_id=tx.ref)
     await _refresh_with_images(db, tx)
-    return _t(tx)
+    return _tx_for(tx, current_user)
 
 
 # ─── Supervisor (deposit) / Manager (withdrawal) review gate ──────────────────
@@ -5407,7 +5503,9 @@ async def _reviewer_action(
     await record_audit(db, f"{actor_role}_{action}", actor=reviewer, entity_type=tx.type.value,
                        entity_id=tx.ref, new=tx.status.value, reason=remark, ip=_client_ip(request))
     await _refresh_with_images(db, tx)
-    return await _with_payout_legs(db, tx)
+    # A Supervisor/Manager is a MERCHANT-role reviewer — redact the receiving account from the
+    # deposit they just acted on (no-op for an Admin reviewer or a non-deposit row).
+    return await _with_payout_legs(db, tx, redact_bank=_redact_bank_for(reviewer))
 
 
 @router.post("/{tx_id}/supervisor/approve", dependencies=[Depends(rate_limit_user(settings.RL_APPROVAL_PER_MIN, 60, "tx-approval"))])

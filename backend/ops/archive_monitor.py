@@ -20,7 +20,7 @@ async def main() -> None:
     from app.core import archive_storage
     from app.core.config import settings
     from app.db.session import AsyncSessionLocal
-    from app.models.models import ArchiveBatch, ArchivedFile
+    from app.models.archive_models import ArchiveBatch, ArchivedFile  # isolated archive registry (canonical on UAT)
 
     root = settings.ARCHIVE_VOLUME_PATH
     fs_total = fs_avail = None

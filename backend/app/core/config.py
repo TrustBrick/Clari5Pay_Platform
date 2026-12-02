@@ -72,6 +72,46 @@ class Settings(BaseSettings):
     # without a code change. Does NOT affect the Agent module (separately demo-gated).
     SEND_TO_APPROVAL_ENABLED: bool = True
 
+    # ── Secure Payment Links (player-facing bank-detail distribution) ──
+    # A merchant raises a deposit and gets back only a Clari5Pay-hosted link; the PLAYER opens it
+    # on a Clari5Pay domain, is shown the receiving bank details (device-bound, max N openings,
+    # TTL-minute validity), submits a UTR + screenshot, and an Admin manually verifies. The
+    # merchant never sees bank details, proof images or tokens. OFF by default so deploying this
+    # code changes NOTHING until an operator opts in (mirrors STORAGE_BACKEND / archive). When
+    # disabled the create + player endpoints return a clean 404 and the portal nav items hide.
+    SECURE_LINKS_ENABLED: bool = False
+    # Public base URL the player link is built on, e.g. "https://secure.clari5pay.in". When empty
+    # the link is returned as a relative "/pay/{token}" path (useful in local/dev).
+    SECURE_LINK_BASE_URL: str = ""
+    SECURE_LINK_TTL_MINUTES: int = 15          # link validity from creation
+    SECURE_LINK_MAX_OPENINGS: int = 3          # successful payment-page accesses before block
+    # Refresh-debounce: a re-activation from the SAME bound device within this many seconds is a
+    # page refresh, not a new opening, so it does not consume the opening limit.
+    SECURE_LINK_REFRESH_GRACE_SECONDS: int = 45
+    # Set the device-binding / CSRF cookies with the Secure flag (HTTPS-only). Keep true in every
+    # real deployment; a local HTTP dev box may set it false so the cookie is accepted over http.
+    SECURE_COOKIE_SECURE: bool = True
+    # Authenticated-encryption key (Fernet — urlsafe-base64, 32 bytes) that seals the RECOVERABLE
+    # link token stored on the session so an authorized merchant/Admin can re-copy the payment URL.
+    # The SHA-256 token_hash remains the authoritative lookup key; this key only protects the
+    # recoverable copy AT REST. Kept OUT of PostgreSQL and supplied via the environment exactly like
+    # SECRET_KEY / DB_PASSWORD. Empty -> tokens are stored as before (plaintext) so local dev and the
+    # test suite work with no key; a real deployment that turns SECURE_LINKS_ENABLED on MUST set it
+    # (enforced for protected environments in validate_security_config). Never returned by any API.
+    # Generate one with:
+    #   python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+    SECURE_LINK_ENC_KEY: str = ""
+
+    # ── Merchant bank-detail redaction (legacy deposit flow) ──
+    # When true, the shared transaction serializer strips receiving-bank details, bank images,
+    # admin UPI/reference, allocation snapshot, the player/deposit UTR and the admin-attached account
+    # image from every MERCHANT-role response (owning merchants AND Supervisor/Manager oversight);
+    # Admin and Super Admin keep full access, and the merchant's OWN uploaded proof/reference is
+    # preserved. Scoped to deposit rows so merchant withdrawal/settlement payout views are untouched.
+    # OFF by default so nothing changes until the Secure Payment Links workflow has replaced the
+    # legacy account-image delivery. Server-side authorization control — never a frontend-only toggle.
+    MERCHANT_BANK_REDACTION: bool = False
+
     # ── Rate limits for sensitive / costly endpoints (max requests per 60-second window) ──
     # Per authenticated user (see app/core/ratelimit.rate_limit_user). Env-tunable so a stack can
     # be adjusted without a code change. Defaults sit well ABOVE normal interactive use so genuine
@@ -227,6 +267,11 @@ class Settings(BaseSettings):
         return self.ENVIRONMENT == "demo"
 
     @property
+    def secure_links_enabled(self) -> bool:
+        """Secure Payment Links feature is turned on for this stack."""
+        return bool(self.SECURE_LINKS_ENABLED)
+
+    @property
     def kyc_configured(self) -> bool:
         """Melento.ai credentials present → Aadhaar/PAN/Passport/OCR can call the provider."""
         return bool(self.MELENTO_API_ID and self.MELENTO_API_KEY)
@@ -306,4 +351,15 @@ def validate_security_config(s: "Settings" = settings) -> None:
         raise InsecureConfigurationError(
             f"SECRET_KEY is too short for the '{env}' environment "
             f"(minimum {MIN_SECRET_KEY_LENGTH} characters)."
+        )
+    # Secure Payment Links: when the feature is ON in a protected environment, the recoverable link
+    # token must be sealed at rest — refuse to start without the encryption key rather than silently
+    # fall back to storing tokens in plaintext. Validated here (startup), never at import, so the
+    # test suite and local dev (feature off / unprotected env) are unaffected.
+    if s.secure_links_enabled and not (s.SECURE_LINK_ENC_KEY or "").strip():
+        raise InsecureConfigurationError(
+            f"SECURE_LINKS_ENABLED is true in the '{env}' environment but SECURE_LINK_ENC_KEY is "
+            "not set. Generate one with `python -c \"from cryptography.fernet import Fernet; "
+            "print(Fernet.generate_key().decode())\"` and set it via the environment so recoverable "
+            "link tokens are encrypted at rest."
         )

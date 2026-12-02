@@ -715,3 +715,40 @@ class AgentAssignmentCreate(BaseModel):
     agentId: int                                   # AgentMaster.id
     agentAccountId: int                            # AgentAccount.id (must belong to the agent)
     paymentMethod: Optional[str] = None            # account type BANK|UPI|QR|CRYPTO (cross-checked)
+
+
+# ─── Secure Payment Link Schemas ──────────────────────────────────────────────
+class SecureLinkCreate(BaseModel):
+    """Merchant creates a deposit + secure link. Only the player reference and amount are supplied;
+    the receiving bank account is chosen by the platform and never returned to the merchant."""
+    playerReference: str
+    amount: float
+
+
+class SecureProofSubmit(BaseModel):
+    """Player submits a UTR + payment screenshot from the hosted page."""
+    utr: str
+    proof: Optional[str] = None
+    proofs: Optional[list[str]] = None             # screenshot(s) as data URLs — type/size validated
+
+
+class SecureVerify(BaseModel):
+    """Admin approve/reject of a submitted secure deposit. A rejection remark is mandatory
+    (enforced in the route)."""
+    decision: str                                  # "approve" | "reject"
+    remark: Optional[str] = None
+
+
+class SecureRevoke(BaseModel):
+    reason: Optional[str] = None
+
+
+class SecureAccountSelect(BaseModel):
+    """Admin selects the receiving bank account and generates the link for a pending request."""
+    accountRef: str
+
+
+class SecureReplace(BaseModel):
+    """Admin revokes a link and issues a replacement bound to a newly selected account."""
+    accountRef: str
+    reason: Optional[str] = None

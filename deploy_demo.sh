@@ -15,7 +15,7 @@ else
 fi
 free -m | head -2
 
-for svc in backend frontend frontend-merchant frontend-admin frontend-sa support; do
+for svc in backend frontend frontend-merchant frontend-admin frontend-sa frontend-pay support; do
   echo "=== $(date +%T) building $svc ==="
   if ! sudo docker compose $F build "$svc"; then
     echo "!!! BUILD FAILED: $svc"

@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from app.core.config import settings, validate_security_config
 from app.db.session import engine, Base
 from app.db.migrate import ensure_schema
-from app.api.routes import auth, users, transactions, ai, accounts, support, notifications, system_logs, bank_accounts, news, admin_upis, blogs, risk, whatsapp, active_users, support_management, kyc, telegram
+from app.api.routes import auth, users, transactions, ai, accounts, support, notifications, system_logs, bank_accounts, news, admin_upis, blogs, risk, whatsapp, active_users, support_management, kyc, telegram, secure_payments
 from app.api.routes import automation
 
 
@@ -29,6 +29,19 @@ async def lifespan(app: FastAPI):
     async with AsyncSessionLocal() as db:
         await seed_blog(db)
         await db.commit()
+    # Purge expired logout-revocation rows (their tokens are already invalid by expiry, so the
+    # rows are dead weight). Advisory cleanup only — never blocks boot.
+    try:
+        from app.core.revocation import purge_expired
+        async with AsyncSessionLocal() as db:
+            removed = await purge_expired(db)
+            await db.commit()
+        if removed:
+            import logging
+            logging.getLogger("clari5pay.startup").info("purged %d expired token-revocation row(s)", removed)
+    except Exception:  # noqa: BLE001 — cleanup must never stop the app booting
+        import logging
+        logging.getLogger("clari5pay.startup").exception("token-revocation purge failed")
     # Report, at boot, whether the withdrawal allocation engine can actually place a payout.
     # Highest Debit is a hard daily limit and an account without one is never chosen, so a
     # database whose accounts are all unconfigured allocates nothing and sends every withdrawal to
@@ -126,6 +139,10 @@ app.include_router(active_users.router)
 app.include_router(support_management.router)
 app.include_router(kyc.router)
 app.include_router(telegram.router)
+# Secure Payment Links (player-facing bank-detail distribution). Mounted always; every endpoint
+# 404s unless SECURE_LINKS_ENABLED=true, so a stack that has not opted in exposes no surface.
+app.include_router(secure_payments.router)
+app.include_router(secure_payments.admin_router)
 
 # Demo/UAT-only admin tools (e.g. POST /api/demo/reset). Not imported/mounted at all
 # unless ENVIRONMENT=demo, so the route is a 404 on Production regardless of auth.

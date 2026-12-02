@@ -9,9 +9,13 @@ COPY . .
 #                            same host and nginx proxies it to the backend container.
 ARG VITE_API_BASE_URL=http://localhost:8001
 ENV VITE_API_BASE_URL=$VITE_API_BASE_URL
-# Which portal this build is: merchant | admin | superadmin | app (default = combined chooser).
+# Which portal this build is: merchant | admin | superadmin | app | pay (default = combined chooser).
 ARG VITE_PORTAL=app
 ENV VITE_PORTAL=$VITE_PORTAL
+# Secure Payment Links feature flag (frontend nav/player gating). "true" to show it; default off so
+# existing portal builds are unchanged. Must be paired with the backend's SECURE_LINKS_ENABLED.
+ARG VITE_SECURE_LINKS=false
+ENV VITE_SECURE_LINKS=$VITE_SECURE_LINKS
 # "demo" shows the DemoBanner + (on the SA build) the Demo Tools reset page. Unset = "production".
 ARG VITE_APP_ENV=production
 ENV VITE_APP_ENV=$VITE_APP_ENV

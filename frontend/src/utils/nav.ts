@@ -1,5 +1,5 @@
 import type { NavItem, User, UserRole } from '../types';
-import { IS_DEMO } from './portal';
+import { IS_DEMO, SECURE_LINKS_ENABLED } from './portal';
 
 // The Blog module has been merged into News — there is no separate Blog menu.
 
@@ -7,6 +7,7 @@ export const NAV: Record<UserRole, NavItem[]> = {
   MERCHANT: [
     { key: 'dashboard', icon: 'dashboard', label: 'Dashboard' },
     { key: 'deposit', icon: 'deposit', label: 'Deposit Management' },
+    ...(SECURE_LINKS_ENABLED ? [{ key: 'secure-links', icon: 'deposit', label: 'Secure Payment Links' } as NavItem] : []),
     { key: 'withdrawal', icon: 'withdrawal', label: 'Withdrawal Management' },
     { key: 'settlement', icon: 'settlement', label: 'Settlement Requests' },
     { key: 'approvals', icon: 'approvals', label: 'Approvals' },
@@ -41,6 +42,7 @@ export const NAV: Record<UserRole, NavItem[]> = {
     { key: 'admin-reports', icon: 'reports', label: 'Reports' },
     { key: 'admin-transactions', icon: 'transactions', label: 'All Transactions' },
     { key: 'admin-accounts', icon: 'account-management', label: 'Account Management' },
+    ...(SECURE_LINKS_ENABLED ? [{ key: 'admin-secure-dist', icon: 'account-management', label: 'Secure Bank Distribution' } as NavItem] : []),
     // Agent Management — READ-ONLY monitoring of the Merchant-portal Agent Module. Same dropdown
     // treatment (and the same orange agent accent) the Merchant portal's Management menu uses.
     // Demo-gated exactly like that menu and like the backend routes, which are only mounted when
@@ -86,6 +88,8 @@ export const NAV: Record<UserRole, NavItem[]> = {
 export const PAGE_TITLES: Record<string, string> = {
   dashboard: 'Dashboard',
   deposit: 'Deposit Management',
+  'secure-links': 'Secure Payment Links',
+  'admin-secure-dist': 'Secure Bank Distribution',
   withdrawal: 'Withdrawal Management',
   settlement: 'Settlement Requests',
   approvals: 'Approvals',
@@ -150,8 +154,8 @@ export const PAGE_TITLES: Record<string, string> = {
 // Maintain Profile + Profile collapse to a single Profile link.
 // Customer Support is available to every merchant role (default for all merchants).
 export const MERCHANT_ROLE_NAV: Record<string, string[]> = {
-  DEO: ['dashboard', 'deposit', 'withdrawal', 'cancel', 'transactions', 'agent-mgmt', 'kyc', 'reports', 'risk-mgmt', 'news', 'support', 'profile'],
-  DEPOSIT_OPERATOR: ['dashboard', 'deposit', 'cancel', 'transactions', 'agent-mgmt', 'reports', 'risk-mgmt', 'news', 'support', 'profile'],
+  DEO: ['dashboard', 'deposit', 'secure-links', 'withdrawal', 'cancel', 'transactions', 'agent-mgmt', 'kyc', 'reports', 'risk-mgmt', 'news', 'support', 'profile'],
+  DEPOSIT_OPERATOR: ['dashboard', 'deposit', 'secure-links', 'cancel', 'transactions', 'agent-mgmt', 'reports', 'risk-mgmt', 'news', 'support', 'profile'],
   WITHDRAWAL_OPERATOR: ['dashboard', 'withdrawal', 'cancel', 'transactions', 'agent-mgmt', 'reports', 'risk-mgmt', 'news', 'support', 'profile'],
   SUPERVISOR: ['dashboard', 'approvals', 'settlement', 'transactions', 'agent-mgmt', 'kyc', 'reports', 'risk-mgmt', 'news', 'support', 'profile'],
   MANAGER: ['dashboard', 'approvals', 'transactions', 'agent-mgmt', 'templates', 'kyc', 'reports', 'risk-mgmt', 'news', 'support', 'profile'],
