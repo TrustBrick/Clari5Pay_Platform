@@ -25,8 +25,9 @@ router = APIRouter(prefix="/api/demo", tags=["demo"])
 # original list and each one references rows this reset removes, so leaving them behind stranded
 # them against parents that no longer existed.
 _RESET_TABLES = [
-    # Children first. The only foreign keys inside this set point transaction_attachment ->
-    # transactions and agent_transaction_audit -> agent_transaction, both satisfied by this order.
+    # Children first. The foreign keys inside this set point transaction_attachment ->
+    # transactions, secure_payment_access -> secure_payment_session -> transactions, and
+    # agent_transaction_audit -> agent_transaction, all satisfied by this order.
     "transaction_attachment",
     "withdrawal_payout_leg",
     "account_ledger",
@@ -36,6 +37,9 @@ _RESET_TABLES = [
     "agent_assignment_history",
     "agent_transaction",
     "account_transaction",
+    # Secure Payment Links: the access-log child first, then the session (FK -> transactions).
+    "secure_payment_access",
+    "secure_payment_session",
     "transactions",
     # Activity logs. Every row is about a transaction that is about to stop existing.
     "notifications",
