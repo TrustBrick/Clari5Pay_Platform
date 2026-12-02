@@ -174,14 +174,20 @@ def test_t_full_mode_redacts_cdm_verification():
 
 # ═══ 3. Admin keeps full access ═══════════════════════════════════════════════════════════════════
 def test_t_admin_gets_full_receiving_account():
-    tx = _deposit_row()
+    tx = _deposit_row()  # deposit_type="UPI" -> an Account-Details-Image account
     d = txr._t(tx, full=True, redact_bank=False)
+    # _t withholds the receiving account's TEXT from EVERY payload (demo's image-based contract,
+    # commit 872355cc): for these deposits the Account Details Image IS the account details, so no
+    # merchant-side role ever receives the text. adminRef, the image itself, and the Admin's
+    # deposit-verification UTR are not that text record and stay. An Admin recovers the withheld
+    # text only on the Admin-only route via _with_admin_account_record() -- proven by
+    # test_detail_endpoint_merchant_vs_admin (admin_view["adminBankDetails"] == "Receiving Co...").
     assert d["adminRef"] == "ACC1"
-    assert d["adminBankDetails"].startswith("Receiving Co")
-    assert d["adminUpiId"] == "receiver@upi"
     assert d["adminBankImage"] is not None
     assert d["adminUtr"] == "AUTR-456"
-    assert d["allocationSnapshot"]["accountNumber"] == "AC999"
+    assert d["adminBankDetails"] is None
+    assert d["adminUpiId"] is None
+    assert d["allocationSnapshot"] is None
 
 
 def test_deposit_admin_utr_redacted_but_merchant_utr_kept():
@@ -270,9 +276,14 @@ async def test_detail_endpoint_flag_off_unchanged(db, redaction_off):
     merchant = await _merchant(db)
     tx = await _persist_deposit(db, merchant)
     view = await txr.get_transaction_detail(str(tx.id), db, merchant)
-    # With the flag off a merchant sees exactly what they saw before the feature.
-    assert view["adminBankDetails"].startswith("Receiving Co")
+    # With the flag off a merchant sees exactly what they saw before the feature. For an
+    # Account-Details-Image deposit that has always been the image channel plus the Admin
+    # reference -- never the receiving-account TEXT, which demo withholds from every merchant
+    # payload regardless of the redaction flag (image-based contract, commit 872355cc).
+    assert view["adminBankDetails"] is None
     assert view["adminRef"] == "ACC1"
+    assert view["accountDetailsImage"] is not None
+    assert view["accountDetailsImage"]["accountRef"] == "ACC1"
 
 
 # ═══ 8. Cross-merchant boundary preserved ═════════════════════════════════════════════════════════
