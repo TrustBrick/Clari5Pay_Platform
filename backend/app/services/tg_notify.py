@@ -52,6 +52,7 @@ _ACTIONS = {
     "settlement_request":  "Review and approve the settlement.",           # → ADMIN
     "supervisor_approved": "Complete the final deposit approval.",          # → ADMIN
     "manager_verified":    "Complete the withdrawal payment.",              # → ADMIN
+    "secure_proof":        "Review the player's payment proof and approve the deposit.",  # → ADMIN
 }
 
 

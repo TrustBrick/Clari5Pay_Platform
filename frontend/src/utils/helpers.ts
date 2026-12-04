@@ -1078,3 +1078,19 @@ export const CHART_DATA = [
   { day: 'Sat', deposit: 145000, withdrawal: 40000 },
   { day: 'Sun', deposit: 88000, withdrawal: 25000 },
 ];
+
+// ── Secure Payment Link status, shown beside the ordinary deposit status ───────────────────────
+const SECURE_STATUS: Record<string, { label: string; color: string; bg: string }> = {
+  ACTIVE:          { label: 'Link Active',       color: '#1565c0', bg: '#e3f2fd' },
+  PROOF_SUBMITTED: { label: 'Payment Submitted', color: '#8a5300', bg: '#fff4e0' },
+  EXPIRED:         { label: 'Link Expired',      color: '#5f6b7a', bg: '#eef0f3' },
+  REVOKED:         { label: 'Link Revoked',      color: '#b71c1c', bg: '#fdecea' },
+  COMPLETED:       { label: 'Paid',              color: '#1b5e20', bg: '#e8f5e9' },
+  REJECTED:        { label: 'Link Rejected',     color: '#b71c1c', bg: '#fdecea' },
+  NO_LINK:         { label: 'Link Not Issued',   color: '#8a5300', bg: '#fff4e0' },
+};
+export const secureStatusInfo = (status?: string | null) =>
+  (status && SECURE_STATUS[status]) || { label: status || 'Secure Link', color: '#5f6b7a', bg: '#eef0f3' };
+// A cancelled deposit's link reads REVOKED underneath; the deposit status already says why.
+export const shownSecureStatus = (t: { secureDelivery?: boolean; secureStatus?: string | null; status: string }): string | null =>
+  !t.secureDelivery || !t.secureStatus || t.status === 'CANCELLED' ? null : t.secureStatus;

@@ -90,6 +90,33 @@ def test_error_message_never_leaks_the_secret():
     assert DEFAULT_DEV_SECRET_KEY not in str(ei2.value)
 
 
+# ── Secure Payment Links encryption key ──────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("env", ["production", "demo"])
+@pytest.mark.parametrize("key", ["", "   ", "not-a-fernet-key", "A" * 20])
+def test_protected_env_rejects_unusable_link_key_when_links_are_on(env, key):
+    with pytest.raises(InsecureConfigurationError) as ei:
+        validate_security_config(
+            _settings(ENVIRONMENT=env, SECURE_LINKS_ENABLED=True, SECURE_LINK_ENC_KEY=key))
+    if key.strip():
+        assert key not in str(ei.value), "the error must not echo the key"
+
+
+@pytest.mark.parametrize("env", ["production", "demo"])
+def test_protected_env_accepts_a_valid_link_key(env):
+    from cryptography.fernet import Fernet
+    validate_security_config(_settings(
+        ENVIRONMENT=env, SECURE_LINKS_ENABLED=True,
+        SECURE_LINK_ENC_KEY=Fernet.generate_key().decode(),
+        SECURE_LINK_BASE_URL="https://pay.example.com"))
+
+
+@pytest.mark.parametrize("env", ["production", "demo"])
+def test_link_key_is_not_required_while_links_are_off(env):
+    validate_security_config(
+        _settings(ENVIRONMENT=env, SECURE_LINKS_ENABLED=False, SECURE_LINK_ENC_KEY="not-a-key"))
+
+
 # ── 3. Melento KYC credentials ───────────────────────────────────────────────────────────────
 
 def test_no_hardcoded_melento_defaults():

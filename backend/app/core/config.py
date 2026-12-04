@@ -81,7 +81,7 @@ class Settings(BaseSettings):
     # disabled the create + player endpoints return a clean 404 and the portal nav items hide.
     SECURE_LINKS_ENABLED: bool = False
     # Public base URL the player link is built on, e.g. "https://secure.clari5pay.in". When empty
-    # the link is returned as a relative "/pay/{token}" path (useful in local/dev).
+    # the link is returned as a relative "/pay#{token}" path (useful in local/dev).
     SECURE_LINK_BASE_URL: str = ""
     SECURE_LINK_TTL_MINUTES: int = 15          # link validity from creation
     SECURE_LINK_MAX_OPENINGS: int = 3          # successful payment-page accesses before block
@@ -363,3 +363,24 @@ def validate_security_config(s: "Settings" = settings) -> None:
             "print(Fernet.generate_key().decode())\"` and set it via the environment so recoverable "
             "link tokens are encrypted at rest."
         )
+    if s.secure_links_enabled:
+        from cryptography.fernet import Fernet
+        try:
+            Fernet((s.SECURE_LINK_ENC_KEY or "").strip().encode("utf-8"))
+        except (ValueError, TypeError):
+            # `from None`: the underlying error must not travel with a message about a secret.
+            raise InsecureConfigurationError(
+                f"SECURE_LINK_ENC_KEY is not a valid Fernet key in the '{env}' environment. It must "
+                "be 32 url-safe base64-encoded bytes, as produced by Fernet.generate_key()."
+            ) from None
+        base_url = (s.SECURE_LINK_BASE_URL or "").strip()
+        if not base_url:
+            raise InsecureConfigurationError(
+                f"SECURE_LINKS_ENABLED is true in the '{env}' environment but SECURE_LINK_BASE_URL "
+                "is not set. Set it to the origin of the player portal (e.g. https://secure.example.com) "
+                "so payment links can be shared."
+            )
+        if not base_url.startswith("https://") and env == "production":
+            raise InsecureConfigurationError(
+                f"SECURE_LINK_BASE_URL must use HTTPS in the '{env}' environment."
+            )

@@ -45,6 +45,8 @@ _NEW_COLUMNS = [
     ("transactions", "admin_upi_id", "VARCHAR(64)"),
     # CARD deposits: the payment gateway link the Admin submits (Link Requested → Link Submitted).
     ("transactions", "payment_link", "VARCHAR(512)"),
+    # Secure Payment Link delivery marker. NULL on every existing row, so nothing changes for them.
+    ("transactions", "secure_delivery_at", "TIMESTAMP"),
     ("transactions", "utr", "VARCHAR(64)"),
     ("transactions", "notes", "TEXT"),
     ("transactions", "risk_analysis", "BOOLEAN DEFAULT FALSE NOT NULL"),
@@ -466,6 +468,9 @@ _NEW_INDEXES = [
     # Withdrawal payout attribution: the balance/statement views filter completed debits by the
     # account they were actually paid from.
     ("ix_txn_payout_account_ref",     "transactions",     "(payout_account_ref)"),
+    # One live Secure Payment Link per deposit.
+    ("uq_secure_session_live",        "secure_payment_session",
+     "(transaction_id) WHERE status IN ('ACTIVE','PROOF_SUBMITTED')", True),
     # Automatic deposit allocation. The engine's hot path is "today's credit used per account",
     # which filters deposits by (admin_ref, tx_date) — this is the index that keeps that a lookup
     # rather than a scan as the transaction table grows.

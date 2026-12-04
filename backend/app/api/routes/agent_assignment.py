@@ -37,6 +37,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import select, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.services import secure_payments as securepay
 from app.db.session import get_db
 from app.models.models import (
     AgentAccount, AgentAssignmentHistory, AgentMaster, Transaction, User, UserRole,
@@ -134,6 +135,9 @@ async def assign_agent(
         raise HTTPException(status_code=403, detail="Agent assignment requires a merchant operator role.")
     business = _business(current_user)
     tx = await _get_tx(db, ref, business)
+    if securepay.is_secure(tx) or securepay.is_eligible(tx):
+        raise HTTPException(status_code=409,
+                            detail="A Secure Payment Link deposit cannot be routed through an agent.")
     base = _base_type(tx)
     allowed = ASSIGNER_ROLES.get(base, set()) | OVERSIGHT_ASSIGNER_ROLES
     role = str(current_user.merchant_role or "").upper()

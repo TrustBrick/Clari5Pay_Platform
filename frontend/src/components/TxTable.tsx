@@ -1,6 +1,7 @@
 import React from 'react';
 import { T } from '../utils/theme';
-import { fmt, typeLabel, depositTypeLabel, memberLabel, isCryptoTx, isCardDeposit, formatIstParts } from '../utils/helpers';
+import { fmt, typeLabel, depositTypeLabel, memberLabel, isCryptoTx, isCardDeposit, formatIstParts, shownSecureStatus } from '../utils/helpers';
+import { SecureLinkActions, SecureStatusChip } from './SecureLink';
 import { Badge, Btn, TableSkeleton, CopyButton } from './UI';
 import { Icon, type IconName } from './Icon';
 import type { Transaction } from '../types';
@@ -24,6 +25,12 @@ interface TxTableProps {
 const rowAction = (mode: ActionMode, t: Transaction): { label: string; action: string; variant: 'primary' | 'ghost'; icon: IconName } | null => {
   const { status, type } = t;
   const isDeposit = type.startsWith('DEPOSIT');
+  // Secure Payment Link deposit: the player pays and submits proof on the hosted page, so there
+  // is no slip step on the merchant's side.
+  if (t.secureDelivery) {
+    if (mode === 'merchant') return { label: 'View Details', action: 'view', variant: 'ghost', icon: 'view' };
+    if (mode === 'admin' && status === 'ACCOUNT_SUBMITTED') return { label: 'Manage Link', action: 'manage', variant: 'ghost', icon: 'link' };
+  }
   // ── Card deposit ──────────────────────────────────────────────────────────────────────────
   // Only the wording of the operator's payment step differs, plus the Admin's first hop — which
   // sends a payment gateway link instead of an account. Everything else, including the Admin's
@@ -122,6 +129,7 @@ const TxTable: React.FC<TxTableProps> = ({ txns, onAction, actionMode = 'none', 
               <td style={{ padding:'11px 14px',color:T.textMuted,whiteSpace:'nowrap' }}>{formatIstParts(t.date, t.time)}</td>
               <td style={{ padding:'11px 14px' }}>
                 <Badge status={t.status} type={t.type} viewerRole={viewerRole} approverRole={t.approverRole} depositType={t.depositType}/>
+                {shownSecureStatus(t) && <span style={{ marginLeft:6 }}><SecureStatusChip status={shownSecureStatus(t)!}/></span>}
                 {t.highRisk && (
                   <span style={{ display:'inline-flex',alignItems:'center',gap:3,marginLeft:6,padding:'2px 8px',borderRadius:6,fontSize:10,fontWeight:800,background:'#fdecea',color:'#b71c1c',whiteSpace:'nowrap',letterSpacing:'0.04em' }}><Icon name="warning" size={11} weight="fill" /> HIGH RISK</span>
                 )}
@@ -136,7 +144,9 @@ const TxTable: React.FC<TxTableProps> = ({ txns, onAction, actionMode = 'none', 
                   {(() => {
                     const a = rowAction(actionMode, t);
                     if (!a) return <span style={{ color:T.textLight }}>—</span>;
-                    return <Btn size="sm" variant={a.variant} onClick={() => onAction!(t, a.action)}><Icon name={a.icon} size={14} /> {a.label}</Btn>;
+                    const button = <Btn size="sm" variant={a.variant} onClick={() => onAction!(t, a.action)}><Icon name={a.icon} size={14} /> {a.label}</Btn>;
+                    if (actionMode !== 'merchant' || !t.secureLink) return button;
+                    return <span style={{ display:'inline-flex',flexDirection:'column',gap:6,alignItems:'flex-start' }}>{button}<SecureLinkActions link={t.secureLink}/></span>;
                   })()}
                 </td>
               )}

@@ -1,8 +1,8 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { T } from '../utils/theme';
 import { Logo, Card, Btn, Input, CopyButton, LoadingScreen } from '../components/UI';
 import { Icon } from '../components/Icon';
-import { fmt } from '../utils/helpers';
+import { fmt, formatDateTime } from '../utils/helpers';
 import { securePaymentsPublicAPI, type SecureBankDetails } from '../services/api';
 
 // The unauthenticated, Clari5Pay-hosted payment page a PLAYER opens from a secure link. It is the
@@ -12,13 +12,17 @@ import { securePaymentsPublicAPI, type SecureBankDetails } from '../services/api
 
 type Phase = 'loading' | 'ready' | 'submitting' | 'done' | 'error';
 
-const tokenFromPath = (): string => {
-  const m = window.location.pathname.match(/\/pay\/([^/?#]+)/);
-  return m ? decodeURIComponent(m[1]) : '';
-};
+// The link is /pay#<token>. A fragment is never sent to a server or in a Referer header, so the
+// bearer token stays out of access logs. No path/query fallback is accepted: a URL that puts the
+// token in the path has already leaked it to the Caddy/nginx access log before any JS runs, so we
+// refuse to silently promote it. The player sees the invalid-link screen and must open a reissued
+// /pay#<token> link instead.
+const tokenFromHash = (): string => window.location.hash.replace(/^#\/?/, '').trim();
 
 const MAX_PROOF_BYTES = 5 * 1024 * 1024;
 const PROOF_ACCEPT = 'image/png,image/jpeg,image/webp,application/pdf';
+// The same shape the server accepts.
+const UTR_RE = /^[A-Za-z0-9][A-Za-z0-9/-]{5,63}$/;
 
 const fileToDataUrl = (file: File): Promise<string> =>
   new Promise((resolve, reject) => {
@@ -61,8 +65,7 @@ const Notice: React.FC<{ icon: string; title: string; message: string; tone?: 'e
   </Card>
 );
 
-const PlayerPaymentPage: React.FC = () => {
-  const token = useRef(tokenFromPath()).current;
+const PaymentSession: React.FC<{ token: string }> = ({ token }) => {
   const [phase, setPhase] = useState<Phase>('loading');
   const [error, setError] = useState<{ title: string; message: string }>({ title: '', message: '' });
   const [details, setDetails] = useState<SecureBankDetails | null>(null);
@@ -122,6 +125,7 @@ const PlayerPaymentPage: React.FC = () => {
   const submit = async () => {
     setSubmitErr('');
     if (!utr.trim()) { setSubmitErr('Enter the UTR / reference number from your payment.'); return; }
+    if (!UTR_RE.test(utr.trim())) { setSubmitErr('A UTR is 6 to 64 letters, digits, "/" or "-", with no spaces.'); return; }
     if (!proof) { setSubmitErr('Attach a screenshot of your payment.'); return; }
     if (!details?.csrfToken) { setSubmitErr('Please reload the page and try again.'); return; }
     setPhase('submitting');
@@ -149,19 +153,30 @@ const PlayerPaymentPage: React.FC = () => {
           {opening && <span style={{ fontSize: 11, color: T.textMuted }}>Opening {opening.n}/{opening.max}</span>}
         </div>
         <p style={{ color: T.textMuted, fontSize: 13, marginBottom: 14 }}>
-          Transfer the exact amount to the account below, then enter your UTR and upload a screenshot.
+          Pay the exact amount using the details below, then enter your UTR and upload a screenshot.
         </p>
 
         {details && (
           <div style={{ background: T.canvas, borderRadius: 10, padding: '4px 14px', marginBottom: 16 }}>
             <Row label="Reference" value={details.ref} />
             <Row label="Amount" value={fmt(details.amount)} copy />
-            <Row label="Bank" value={details.bankName} />
-            <Row label="Account Name" value={details.accountName} />
-            <Row label="Account Number" value={details.accountNumber} copy />
-            <Row label="IFSC" value={details.ifsc} copy />
+            {details.paymentMethod && <Row label="Payment Method" value={details.paymentMethod} />}
+            {details.upiId && <Row label="UPI ID" value={details.upiId} copy />}
+            {details.accountName && <Row label="Account Name" value={details.accountName} />}
+            {details.bankName && <Row label="Bank" value={details.bankName} />}
+            {details.accountNumber && <Row label="Account Number" value={details.accountNumber} copy />}
+            {details.ifsc && <Row label="IFSC" value={details.ifsc} copy />}
             {details.branch && <Row label="Branch" value={details.branch} />}
           </div>
+        )}
+
+        {details && (
+          <ol style={{ color: T.textMuted, fontSize: 12.5, lineHeight: 1.7, margin: '0 0 16px', paddingLeft: 18, listStyle: 'decimal' }}>
+            <li>Send exactly {fmt(details.amount)}{details.upiId ? ' to the UPI ID or bank account above' : ' to the bank account above'}.</li>
+            <li>Copy the UTR / transaction reference shown by your bank or UPI app.</li>
+            <li>Enter it below with a screenshot of the successful payment.</li>
+            {details.expiresAt && <li>Finish before {formatDateTime(details.expiresAt)}; the link expires then.</li>}
+          </ol>
         )}
 
         <label style={{ fontSize: 13, fontWeight: 600 }}>UTR / Reference number</label>
@@ -185,6 +200,18 @@ const PlayerPaymentPage: React.FC = () => {
       </Card>
     </Shell>
   );
+};
+
+// Opening a different link in the same tab changes only the fragment, which does not reload the
+// page, so the session is remounted for the new token.
+const PlayerPaymentPage: React.FC = () => {
+  const [token, setToken] = useState(tokenFromHash);
+  useEffect(() => {
+    const onChange = () => setToken(tokenFromHash());
+    window.addEventListener('hashchange', onChange);
+    return () => window.removeEventListener('hashchange', onChange);
+  }, []);
+  return <PaymentSession key={token} token={token} />;
 };
 
 export default PlayerPaymentPage;

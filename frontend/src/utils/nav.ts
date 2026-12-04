@@ -7,7 +7,6 @@ export const NAV: Record<UserRole, NavItem[]> = {
   MERCHANT: [
     { key: 'dashboard', icon: 'dashboard', label: 'Dashboard' },
     { key: 'deposit', icon: 'deposit', label: 'Deposit Management' },
-    ...(SECURE_LINKS_ENABLED ? [{ key: 'secure-links', icon: 'deposit', label: 'Secure Payment Links' } as NavItem] : []),
     { key: 'withdrawal', icon: 'withdrawal', label: 'Withdrawal Management' },
     { key: 'settlement', icon: 'settlement', label: 'Settlement Requests' },
     { key: 'approvals', icon: 'approvals', label: 'Approvals' },
@@ -88,7 +87,6 @@ export const NAV: Record<UserRole, NavItem[]> = {
 export const PAGE_TITLES: Record<string, string> = {
   dashboard: 'Dashboard',
   deposit: 'Deposit Management',
-  'secure-links': 'Secure Payment Links',
   'admin-secure-dist': 'Secure Bank Distribution',
   withdrawal: 'Withdrawal Management',
   settlement: 'Settlement Requests',
@@ -154,8 +152,8 @@ export const PAGE_TITLES: Record<string, string> = {
 // Maintain Profile + Profile collapse to a single Profile link.
 // Customer Support is available to every merchant role (default for all merchants).
 export const MERCHANT_ROLE_NAV: Record<string, string[]> = {
-  DEO: ['dashboard', 'deposit', 'secure-links', 'withdrawal', 'cancel', 'transactions', 'agent-mgmt', 'kyc', 'reports', 'risk-mgmt', 'news', 'support', 'profile'],
-  DEPOSIT_OPERATOR: ['dashboard', 'deposit', 'secure-links', 'cancel', 'transactions', 'agent-mgmt', 'reports', 'risk-mgmt', 'news', 'support', 'profile'],
+  DEO: ['dashboard', 'deposit', 'withdrawal', 'cancel', 'transactions', 'agent-mgmt', 'kyc', 'reports', 'risk-mgmt', 'news', 'support', 'profile'],
+  DEPOSIT_OPERATOR: ['dashboard', 'deposit', 'cancel', 'transactions', 'agent-mgmt', 'reports', 'risk-mgmt', 'news', 'support', 'profile'],
   WITHDRAWAL_OPERATOR: ['dashboard', 'withdrawal', 'cancel', 'transactions', 'agent-mgmt', 'reports', 'risk-mgmt', 'news', 'support', 'profile'],
   SUPERVISOR: ['dashboard', 'approvals', 'settlement', 'transactions', 'agent-mgmt', 'kyc', 'reports', 'risk-mgmt', 'news', 'support', 'profile'],
   MANAGER: ['dashboard', 'approvals', 'transactions', 'agent-mgmt', 'templates', 'kyc', 'reports', 'risk-mgmt', 'news', 'support', 'profile'],
