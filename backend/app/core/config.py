@@ -191,9 +191,93 @@ class Settings(BaseSettings):
         configured, so production keeps its current behaviour untouched."""
         return bool(self.is_demo and self.WHATSAPP_PROVIDER.lower() == "twilio" and self.WHATSAPP_CONTENT_SID)
 
+    # ── Secure Payment Links ──────────────────────────────────────────────────────────────────
+    # A deposit can be delivered to the player as a one-time hosted link (player opens it, sees the
+    # receiving bank details on a hosted page, submits a UTR + screenshot, Admin verifies). OFF by
+    # default so deploying this code changes NOTHING until an operator opts in: every endpoint 404s
+    # and no link is ever generated while this is false.
+    SECURE_LINKS_ENABLED: bool = False
+    # Public base URL the player link is built on, e.g. "https://secure.example.com". When empty the
+    # link is returned as a relative "/pay#{token}" path (useful in local/dev).
+    SECURE_LINK_BASE_URL: str = ""
+    SECURE_LINK_TTL_MINUTES: int = 15          # link validity from creation
+    SECURE_LINK_MAX_OPENINGS: int = 3          # successful payment-page accesses before block
+    # A re-activation from the SAME bound device within this many seconds is a page refresh, not a
+    # new opening, so it does not consume the opening limit.
+    SECURE_LINK_REFRESH_GRACE_SECONDS: int = 45
+    # Set the device-binding / CSRF cookies with the Secure flag (HTTPS-only). Keep true in every
+    # real deployment; a local HTTP dev box may set it false.
+    SECURE_COOKIE_SECURE: bool = True
+    # Fernet key (urlsafe-base64, 32 bytes) sealing the RECOVERABLE link token at rest so an
+    # authorized merchant/Admin can re-copy the URL. Supplied via the environment like SECRET_KEY.
+    # Empty -> tokens stored as before (plaintext); a deployment that turns the feature ON MUST set
+    # it (enforced by validate_secure_links_config). Never returned by any API.
+    #   python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+    SECURE_LINK_ENC_KEY: str = ""
+    # When true, the shared transaction serializer strips receiving-bank details from MERCHANT-role
+    # responses on deposit rows (Admin/Super Admin keep full access). Independent, legacy toggle;
+    # OFF by default. The Secure Payment Links redaction keys off transactions.secure_delivery_at
+    # and does NOT depend on this flag.
+    MERCHANT_BANK_REDACTION: bool = False
+
+    @property
+    def secure_links_enabled(self) -> bool:
+        """Secure Payment Links feature is turned on for this stack."""
+        return bool(self.SECURE_LINKS_ENABLED)
+
     class Config:
         env_file = ".env"
         env_file_encoding = "utf-8"
 
 
 settings = Settings()
+
+
+# ── Secure Payment Links: startup hardening ─────────────────────────────────────────────────────
+# When the feature is turned ON in a protected (production/demo) environment, the recoverable link
+# token must be sealed at rest and the link must be shareable over HTTPS. This is validated at
+# STARTUP (see main.py's lifespan), never at import, so the test suite and local dev (feature off /
+# unprotected env) are unaffected. A no-op whenever SECURE_LINKS_ENABLED is false — which keeps
+# existing Production startup behaviour unchanged until the feature is deliberately enabled.
+PROTECTED_ENVIRONMENTS = {"production", "demo"}
+
+
+class InsecureConfigurationError(RuntimeError):
+    """Raised at startup when a protected environment enables Secure Payment Links unsafely.
+
+    The message is always safe to log: it names WHAT is wrong and HOW to fix it, and never
+    contains the secret value itself.
+    """
+
+
+def validate_secure_links_config(s: "Settings" = settings) -> None:
+    """Fail fast when Secure Payment Links is enabled without a usable encryption key / base URL in
+    a protected environment. Does nothing when the feature is off or the environment is local."""
+    env = (s.ENVIRONMENT or "").strip().lower()
+    if not s.secure_links_enabled or env not in PROTECTED_ENVIRONMENTS:
+        return
+    if not (s.SECURE_LINK_ENC_KEY or "").strip():
+        raise InsecureConfigurationError(
+            f"SECURE_LINKS_ENABLED is true in the '{env}' environment but SECURE_LINK_ENC_KEY is "
+            "not set. Generate one with `python -c \"from cryptography.fernet import Fernet; "
+            "print(Fernet.generate_key().decode())\"` and set it via the environment so recoverable "
+            "link tokens are encrypted at rest."
+        )
+    from cryptography.fernet import Fernet
+    try:
+        Fernet((s.SECURE_LINK_ENC_KEY or "").strip().encode("utf-8"))
+    except (ValueError, TypeError):
+        raise InsecureConfigurationError(
+            f"SECURE_LINK_ENC_KEY is not a valid Fernet key in the '{env}' environment. It must "
+            "be 32 url-safe base64-encoded bytes, as produced by Fernet.generate_key()."
+        ) from None
+    base_url = (s.SECURE_LINK_BASE_URL or "").strip()
+    if not base_url:
+        raise InsecureConfigurationError(
+            f"SECURE_LINKS_ENABLED is true in the '{env}' environment but SECURE_LINK_BASE_URL "
+            "is not set. Set it to the origin of the player portal (e.g. https://secure.example.com)."
+        )
+    if not base_url.startswith("https://") and env == "production":
+        raise InsecureConfigurationError(
+            f"SECURE_LINK_BASE_URL must use HTTPS in the '{env}' environment."
+        )

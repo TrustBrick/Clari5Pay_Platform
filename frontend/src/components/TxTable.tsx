@@ -24,6 +24,12 @@ interface TxTableProps {
 const rowAction = (mode: ActionMode, t: Transaction): { label: string; action: string; variant: 'primary' | 'ghost'; icon: IconName } | null => {
   const { status, type } = t;
   const isDeposit = type.startsWith('DEPOSIT');
+  // ── Secure Payment Link deposit (merchant) ──────────────────────────────────────────────────
+  // There is no slip to upload — the player pays on Clari5Pay's hosted page. While the link is live
+  // the merchant action opens the same modal, which shows only the link + status (no pay/proof UI).
+  if (mode === 'merchant' && isDeposit && t.secureDelivery && status === 'ACCOUNT_SUBMITTED') {
+    return { label: 'View / Share Link', action: 'slip', variant: 'primary', icon: 'link' };
+  }
   // ── Card deposit ──────────────────────────────────────────────────────────────────────────
   // Only the wording of the operator's payment step differs, plus the Admin's first hop — which
   // sends a payment gateway link instead of an account. Everything else, including the Admin's

@@ -13,6 +13,8 @@ import { TxExportButton, exportTransactionsPdf } from '../components/TxExport';
 import TxSearchFilters from '../components/TxSearchFilters';
 import { exportTransactionsXlsx, downloadXlsx } from '../utils/xlsx';
 import { ProofGallery, ReceiptImage } from './MerchantPages';
+import { AdminSecureLinkPanel } from '../components/SecureLink';
+import type { SecureLinkRecord } from '../services/api';
 import { AgentLedgerReport } from './ReportsPage';
 import { useAuth } from '../context/AuthContext';
 import { usePoll, PRESENCE_POLL_MS, useActivitySignal } from '../utils/usePoll';
@@ -103,6 +105,22 @@ const RequestModal: React.FC<{
     transactionAPI.recordView(tx.id);
   }, [tx.id]);
 
+  // Secure Payment Links. The admin-only record (status, player UTR + private proof images,
+  // opening/expiry counters, revoke/reissue eligibility) loads lazily for a secure deposit and
+  // drives AdminSecureLinkPanel below. `reissuing` reuses the ordinary Choose-Account step to send
+  // a new account (the reissue) — there is no separate reissue workflow. `secureTick` forces a
+  // reload after a revoke so the panel reflects the new state in place.
+  const isSecure = !!(record.secureDelivery || tx.secureDelivery);
+  const [secureRecord, setSecureRecord] = useState<SecureLinkRecord | null>(null);
+  const [reissuing, setReissuing] = useState(false);
+  const [secureTick, setSecureTick] = useState(0);
+  useEffect(() => {
+    if (!isSecure) { setSecureRecord(null); return; }
+    let alive = true;
+    transactionAPI.secureLinkRecord(tx.id).then(r => { if (alive) setSecureRecord(r); }).catch(() => {});
+    return () => { alive = false; };
+  }, [tx.id, isSecure, secureTick]);
+
   // Admin steps. Deposits reach the admin as SLIP_SUBMITTED only after Supervisor approval;
   // withdrawals/settlements reach the admin as SLIP_SUBMITTED only after Manager approval
   // (legacy withdrawals may still sit in ACCOUNT_REQUESTED — keep them payable).
@@ -110,7 +128,9 @@ const RequestModal: React.FC<{
   // own step and is excluded from the account picker. Every later step is shared, so the
   // reviewer-approved (SLIP_SUBMITTED) hop below covers Card exactly like any other deposit.
   const cardLinkStep = canAct && isCardDeposit && tx.status === 'ACCOUNT_REQUESTED';
-  const chooseStep = canAct && isDeposit && !isCardDeposit && tx.status === 'ACCOUNT_REQUESTED'; // pick account → auto PNG
+  // `reissuing` reopens the same account picker for a secure deposit already in ACCOUNT_SUBMITTED, so
+  // sending a new account reissues the link through the ordinary account-send path (no new workflow).
+  const chooseStep = canAct && isDeposit && !isCardDeposit && (tx.status === 'ACCOUNT_REQUESTED' || reissuing); // pick account → auto PNG
   const depositDoneStep = canAct && isDeposit && tx.status === 'SLIP_SUBMITTED'; // review slip → Deposited
   const payStep = canAct && !isDeposit && (tx.status === 'SLIP_SUBMITTED' || tx.status === 'ACCOUNT_REQUESTED'); // pay merchant → upload receipt → Completed
   const active = ['ACCOUNT_REQUESTED', 'ACCOUNT_SUBMITTED', 'SLIP_SUBMITTED'].includes(tx.status);
@@ -147,6 +167,21 @@ const RequestModal: React.FC<{
       showToast(`Member ${tx.memberId || tx.ref} flagged HIGH RISK`);
       onDone?.(); onClose();
     } catch { showToast('Failed to flag high risk', 'error'); }
+    finally { setSaving(false); }
+  };
+
+  // Secure link — revoke the still-usable link (e.g. to reissue to another account). The deposit
+  // stays open for the admin to reissue or reject; the panel reloads in place so the new state shows.
+  const revokeSecure = async (reason: string) => {
+    setSaving(true);
+    try {
+      await transactionAPI.revokeSecureLink(tx.id, reason || undefined);
+      showToast(`${tx.ref} — secure link revoked`);
+      const d = await transactionAPI.getDetail(tx.id).catch(() => null);
+      if (d) setRecord(d);
+      setSecureTick(t => t + 1);
+      onDone?.();
+    } catch (e: any) { showToast(e?.response?.data?.detail || 'Failed to revoke the link', 'error'); }
     finally { setSaving(false); }
   };
 
@@ -396,6 +431,21 @@ const RequestModal: React.FC<{
           )}
         </div>
       </div>
+
+      {/* Secure Payment Link — the admin's record for a secure deposit, shown inside this same
+          transaction modal (not a separate workflow): link status, the player's UTR + private proof
+          images, opening/expiry counters, and Revoke / Reissue. Reissue reopens the account picker
+          above; revoke calls the revoke route. */}
+      {isSecure && secureRecord && (
+        <AdminSecureLinkPanel
+          record={secureRecord}
+          canAct={canAct}
+          busy={saving}
+          onRevoke={revokeSecure}
+          onReissue={() => setReissuing(true)}
+          renderProofs={(urls) => (urls.length ? <ProofGallery srcs={urls} /> : null)}
+        />
+      )}
 
       {/* Merchant payment slip (deposit) */}
       {isDeposit && (imgs.merchantProof || tx.merchantRef) && (

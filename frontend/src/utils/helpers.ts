@@ -986,3 +986,23 @@ export const CHART_DATA = [
   { day: 'Sat', deposit: 145000, withdrawal: 40000 },
   { day: 'Sun', deposit: 88000, withdrawal: 25000 },
 ];
+
+// ── Secure Payment Links ──────────────────────────────────────────────────────────────────────
+// Status chip styling + label for a secure link, used in the merchant and admin transaction views.
+export const secureStatusInfo = (status?: string | null): { label: string; color: string; bg: string } => {
+  const map: Record<string, { label: string; color: string; bg: string }> = {
+    ACTIVE: { label: 'Link Active', color: T.info, bg: T.infoBg },
+    PROOF_SUBMITTED: { label: 'Proof Submitted', color: T.blue, bg: T.infoBg },
+    COMPLETED: { label: 'Completed', color: T.success, bg: T.successBg },
+    EXPIRED: { label: 'Link Expired', color: T.warning, bg: T.warningBg },
+    REVOKED: { label: 'Link Revoked', color: T.danger, bg: T.dangerBg },
+    REJECTED: { label: 'Rejected', color: T.danger, bg: T.dangerBg },
+    NO_LINK: { label: 'No Link', color: T.danger, bg: T.dangerBg },
+  };
+  return map[String(status || '').toUpperCase()] || { label: String(status || '—'), color: T.textMuted, bg: T.borderLight };
+};
+
+// The secure status to SHOW on a transaction. Only secure deposits carry one; a secure row that has
+// never had a usable link (delivery failed) reads NO_LINK so the merchant knows no details went out.
+export const shownSecureStatus = (tx: { secureDelivery?: boolean; secureStatus?: string | null }): string | null =>
+  tx.secureDelivery ? (tx.secureStatus || 'NO_LINK') : null;

@@ -2,14 +2,18 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from contextlib import asynccontextmanager
-from app.core.config import settings
+from app.core.config import settings, validate_secure_links_config
 from app.db.session import engine, Base
 from app.db.migrate import ensure_schema
-from app.api.routes import auth, users, transactions, ai, accounts, support, notifications, system_logs, bank_accounts, news, admin_upis, blogs, risk, whatsapp, active_users, support_management, kyc, telegram
+from app.api.routes import auth, users, transactions, ai, accounts, support, notifications, system_logs, bank_accounts, news, admin_upis, blogs, risk, whatsapp, active_users, support_management, kyc, telegram, secure_payments
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Secure Payment Links: if the feature is enabled in a protected environment, refuse to start
+    # without a valid encryption key + HTTPS base URL. No-op while the feature is off, so existing
+    # Production startup behaviour is unchanged.
+    validate_secure_links_config(settings)
     # Create tables on startup (use Alembic in production)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
@@ -49,6 +53,11 @@ app.add_middleware(
         "https://admin.win365jackpot.com",
         "https://sa.win365jackpot.com",
         "https://support.win365jackpot.com",
+        # Secure Payment Links player portal. The player page is served same-origin via Caddy, so
+        # browser requests normally do NOT trigger CORS; this entry is for out-of-band access from
+        # the player host (debug tools, proxy variants) and to keep the allowlist complete when the
+        # `frontend-pay` service is started with the `secure-links` compose profile.
+        "https://pay.win365jackpot.com",
         # Demo/UAT portals (separate EC2 + RDS; harmless to also allow here).
         "https://demo.win365jackpot.com",
         "https://demo-merchant.win365jackpot.com",
@@ -82,6 +91,10 @@ app.include_router(active_users.router)
 app.include_router(support_management.router)
 app.include_router(kyc.router)
 app.include_router(telegram.router)
+# Secure Payment Links: player (unauthenticated) + admin monitor. Every endpoint 404s unless
+# settings.secure_links_enabled is true, so the surface stays inert on Production until opted in.
+app.include_router(secure_payments.router)
+app.include_router(secure_payments.admin_router)
 
 # Demo/UAT-only admin tools (e.g. POST /api/demo/reset). Not imported/mounted at all
 # unless ENVIRONMENT=demo, so the route is a 404 on Production regardless of auth.

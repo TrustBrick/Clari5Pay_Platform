@@ -426,6 +426,19 @@ export const transactionAPI = {
     const res = await api.post<Transaction>(`/api/transactions/${id}/flag-risk`, { reason });
     return res.data;
   },
+  // Secure Payment Links (admin-only). The full record — link status, player UTR + private proof
+  // images, opening/expiry counters — for the secure panel inside the normal transaction detail.
+  secureLinkRecord: async (id: string) => {
+    const res = await api.get<SecureLinkRecord>(`/api/transactions/${id}/secure-link`);
+    return res.data;
+  },
+  // Revoke a still-usable secure link (e.g. before reissuing to a different account). REISSUE itself
+  // is the ordinary account-send — call submitAccount again with the new account; there is no
+  // separate reissue endpoint.
+  revokeSecureLink: async (id: string, reason?: string) => {
+    const res = await api.post<Transaction>(`/api/transactions/${id}/secure-link/revoke`, { reason });
+    return res.data;
+  },
   // `range` bounds only the report TABLE's rows to the selected date window — every card,
   // analytic, trend and the running-balance column stay all-time. Omit it for the full payload.
   reports: async (range?: ReportRange) => {
@@ -439,6 +452,81 @@ export const transactionAPI = {
       params: cleanPagedParams({ ...(merchant ? { merchant } : {}), ...(range || {}) }),
     });
     return res.data;
+  },
+};
+
+// ── Secure Payment Links ──────────────────────────────────────────────────────────────────────
+/** The receiving-account snapshot released to an activated, device-bound player (player page only). */
+export interface SecureBankDetails {
+  ref: string;
+  playerReference?: string;
+  amount: number;
+  paymentMethod?: string | null;
+  upiId?: string | null;
+  accountName?: string | null;
+  bankName?: string | null;
+  accountNumber?: string | null;
+  ifsc?: string | null;
+  branch?: string | null;
+  accountType?: string | null;
+  expiresAt?: string | null;
+  csrfToken?: string | null;
+}
+
+/** One session as the Admin sees it on the transaction detail screen (bank snapshot, UTR, proofs). */
+export interface SecureSessionAdmin {
+  id: number;
+  status: string;
+  accountRef?: string | null;
+  bankDetails?: { bankName?: string; accountName?: string; accountNumber?: string; ifsc?: string; upiId?: string; branch?: string } | null;
+  utr?: string | null;
+  proofs?: string[] | null;
+  openingCount: number;
+  maxOpenings: number;
+  expiresAt?: string | null;
+  firstAccessAt?: string | null;
+  lastAccessAt?: string | null;
+  proofSubmittedAt?: string | null;
+  revokedAt?: string | null;
+  revokedBy?: string | null;
+  revokeReason?: string | null;
+  superseded?: boolean;
+}
+
+/** The admin-only record behind AdminSecureLinkPanel (GET /api/transactions/:id/secure-link). */
+export interface SecureLinkRecord {
+  status: string;                 // ACTIVE / EXPIRED / REVOKED / PROOF_SUBMITTED / COMPLETED / REJECTED / NO_LINK
+  link?: string | null;           // shareable /pay#<token> URL while usable
+  session: SecureSessionAdmin | null;
+  canRevoke: boolean;
+  canReissue: boolean;
+  reissueNote?: string | null;
+}
+
+/** The player payment page's unauthenticated API. The raw token travels in the request BODY (never a
+ *  query string), and cookies carry the device binding + CSRF, so every call is credentialed. */
+export const securePaymentsPublicAPI = {
+  validate: async (token: string) => {
+    const res = await api.post('/api/secure-payments/validate', { token }, { withCredentials: true });
+    return res.data as {
+      status: string; proofSubmitted: boolean; openingCount: number; maxOpenings: number;
+      expiresAt?: string | null; alreadyBound?: boolean; amount?: number; playerReference?: string;
+    };
+  },
+  activate: async (token: string) => {
+    const res = await api.post('/api/secure-payments/activate', { token }, { withCredentials: true });
+    return res.data as {
+      openingNumber: number; maxOpenings: number; refreshed: boolean; csrfToken: string; status: string;
+    };
+  },
+  details: async (token: string) => {
+    const res = await api.post('/api/secure-payments/details', { token }, { withCredentials: true });
+    return res.data as SecureBankDetails;
+  },
+  submitProof: async (token: string, csrfToken: string, utr: string, proofs: string[]) => {
+    const res = await api.post('/api/secure-payments/submit-proof', { token, utr, proofs },
+      { withCredentials: true, headers: { 'X-CSRF-Token': csrfToken } });
+    return res.data as { ok?: boolean; status?: string };
   },
 };
 

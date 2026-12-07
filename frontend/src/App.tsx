@@ -8,7 +8,8 @@ import SessionManager from './components/SessionManager';
 import DemoBanner from './components/DemoBanner';
 import LoginPage from './pages/LoginPage';
 import PortalChooser from './pages/PortalChooser';
-import { PORTAL, IS_DEMO } from './utils/portal';
+import PlayerPaymentPage from './pages/PlayerPaymentPage';
+import { PORTAL, IS_DEMO, SECURE_LINKS_ENABLED } from './utils/portal';
 import {
   MerchantDashboard, DepositManagement, WithdrawalManagement, SettlementManagement,
   TransactionHistory, BalancePage, RiskPage, MerchantSupportChat, ProfilePage,
@@ -165,6 +166,12 @@ const App: React.FC = () => {
   // Presence heartbeat — keeps the logged-in user marked Online for the Active Users view.
   // Best-effort; fires on interval + focus/visibility like the rest of the app.
   usePoll(() => { if (user) activeUsersAPI.heartbeat(); }, 25000);
+
+  // The player payment portal (frontend-pay build) is a standalone, unauthenticated page: no
+  // sidebar, header, login or chooser. It only renders the hosted secure-payment page, which reads
+  // its token from the URL fragment. Guarded by the feature flag so a build without it shipped stays
+  // dark (the backend also refuses when SECURE_LINKS_ENABLED is off).
+  if (PORTAL === 'pay') return SECURE_LINKS_ENABLED ? <PlayerPaymentPage /> : null;
 
   // app.win365jackpot.com is just a chooser that routes users to their dedicated portal.
   if (PORTAL === 'app') return (<><DemoBanner /><PortalChooser /></>);

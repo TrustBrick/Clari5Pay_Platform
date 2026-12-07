@@ -2,7 +2,7 @@ from datetime import datetime, date
 from typing import Optional
 from sqlalchemy import (
     String, Integer, Boolean, Float, DateTime, Date,
-    ForeignKey, Enum as SAEnum, Text, UniqueConstraint
+    ForeignKey, Enum as SAEnum, Index, Text, UniqueConstraint, text
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship, column_property
 import enum
@@ -203,6 +203,11 @@ class Transaction(Base):
     # UPI ID the Admin sends for every other deposit type — none of which can hold a URL — so it
     # gets its own column rather than overloading one of theirs. NULL on every non-Card row.
     payment_link: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    # Bank/UPI deposits delivered by Secure Payment Link: set the first time the receiving
+    # account is distributed that way (or that delivery fails) and NEVER cleared. Merchant
+    # redaction of the receiving details keys off this, so it survives expiry, revocation,
+    # cancellation, rejection and reissue. NULL on every other row.
+    secure_delivery_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     admin_utr: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)       # agent's payment UTR (withdrawal/settlement payout)
     payout_mode: Mapped[Optional[str]] = mapped_column(String(24), nullable=True)     # withdrawal: BANK / UPI / CASH / CRYPTO
     payout_details: Mapped[Optional[str]] = mapped_column(Text, nullable=True)        # withdrawal: mode-specific fields as JSON
@@ -508,6 +513,98 @@ class Notification(Base):
     message: Mapped[str] = mapped_column(Text, nullable=False)
     icon: Mapped[str] = mapped_column(String(8), default="🔔", nullable=False)
     read: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+# ── Secure Payment Links ────────────────────────────────────────────────────────────────────────
+# A deposit may be delivered to the player as a one-time hosted link: the player opens it, is shown
+# receiving bank details on a hosted page, and submits a UTR + screenshot.
+# The receiving-account snapshot, device binding, opening counter, player UTR and player-submitted
+# proof all live HERE — never on the merchant-visible `transactions` columns — which is what keeps
+# the existing transaction serializer (`_t`) from ever leaking bank details or proofs to a merchant.
+class SecurePaymentSession(Base):
+    """One secure payment link / player session of a deposit."""
+    __tablename__ = "secure_payment_session"
+    # At most one usable (or awaiting-verification) link per deposit, enforced by the database
+    # as well as by the row locks in services/secure_payments.
+    __table_args__ = (
+        Index("uq_secure_session_live", "transaction_id", unique=True,
+              postgresql_where=text("status IN ('ACTIVE','PROOF_SUBMITTED')"),
+              sqlite_where=text("status IN ('ACTIVE','PROOF_SUBMITTED')")),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    # The deposit this link serves. A deposit may own more than one session over time — a revoked
+    # link plus its replacement — so this is indexed but NOT unique; exactly one is ever ACTIVE.
+    transaction_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("transactions.id"), index=True, nullable=False)
+    merchant_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), index=True, nullable=False)
+    player_reference: Mapped[str] = mapped_column(String(128), nullable=False)
+    amount: Mapped[float] = mapped_column(Float, nullable=False)
+
+    # sha256 of the raw link token — the authoritative lookup/validation key (plaintext is never
+    # compared).
+    token_hash: Mapped[Optional[str]] = mapped_column(String(64), unique=True, index=True, nullable=True)
+    # A recoverable copy of the token, SEALED at rest (core/secure_links), so the URL can be
+    # re-copied. Served only to the user who raised the deposit and to Admins — never in the
+    # player serializer, logs or notifications.
+    link_token: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+    # ACTIVE | PROOF_SUBMITTED | EXPIRED | REVOKED | COMPLETED | REJECTED
+    status: Mapped[str] = mapped_column(String(24), default="ACTIVE", nullable=False)
+
+    # The receiving account the engine selected, and an immutable JSON snapshot of its bank details
+    # AS SENT to the player. PRIVATE — returned only to the player (after activation) and to Admins.
+    account_ref: Mapped[Optional[str]] = mapped_column(String(40), index=True, nullable=True)
+    account_snapshot: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+    # Three-opening security logic.
+    opening_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_openings: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+
+    # Device binding: sha256 of the server-issued device secret (set in an HttpOnly cookie on the
+    # first activation). A later request must present the matching cookie. NULL until first open.
+    device_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    # CSRF secret (double-submit) issued at activation.
+    csrf_secret: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+    # The 15-minute validity runs from link generation (account assignment).
+    expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    first_access_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    last_access_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
+    # Player submission (PRIVATE — admin-only).
+    proof_submitted_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    submitted_utr: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    submitted_proofs: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # JSON array of refs
+
+    # Admin revocation / verification.
+    revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    revoked_by: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    revoke_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    verified_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    verified_by: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    verify_remark: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+
+class SecurePaymentAccess(Base):
+    """Append-only access/activity log for a secure payment session — one row per event."""
+    __tablename__ = "secure_payment_access"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    session_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("secure_payment_session.id"), index=True, nullable=False)
+    transaction_id: Mapped[Optional[int]] = mapped_column(Integer, index=True, nullable=True)
+    merchant_id: Mapped[Optional[int]] = mapped_column(Integer, index=True, nullable=True)
+    # LINK_GENERATED | LINK_OPENED | PAGE_ACCESSED | BANK_DETAILS_DISPLAYED | PROOF_SUBMITTED |
+    # LINK_EXPIRED | LINK_REVOKED | UNAUTHORIZED_ACCESS
+    event_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    opening_number: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    success: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    ip_address: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    user_agent: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    detail: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
 
 

@@ -53,6 +53,30 @@ services:
     depends_on:
       - backend
 
+  # ── Player payment portal (Secure Payment Links) — PREPARED, NOT DEPLOYED ──
+  # The unauthenticated hosted page a player opens from a /pay#<token> link. It is gated behind the
+  # `secure-links` compose profile, so an ordinary `docker compose -f docker-compose.prod.yml -f
+  # docker-compose.https.yml up -d` does NOT start it and production is unchanged. Enabling it is a
+  # deliberate, separately-approved step (see docs/SECURE_LINKS_DEPLOYMENT.md):
+  #   1. add the DNS A record pay.win365jackpot.com → 13.127.94.68;
+  #   2. uncomment the pay.win365jackpot.com site block in the Caddyfile (Caddy then issues TLS);
+  #   3. set the backend env SECURE_LINKS_ENABLED=true, SECURE_LINK_ENC_KEY=<fernet key>,
+  #      SECURE_LINK_BASE_URL=https://pay.win365jackpot.com;
+  #   4. start with the profile:  docker compose ... --profile secure-links up -d --build
+  frontend-pay:                      # pay.win365jackpot.com — player payment page
+    profiles: ["secure-links"]
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: ""        # same-origin; Caddy proxies /api to the backend
+        VITE_PORTAL: "pay"
+        VITE_SECURE_LINKS: "true"    # the player build must have the feature on
+    container_name: clari5pay_ui_pay
+    restart: unless-stopped
+    depends_on:
+      - backend
+
   # Customer Support agent portal (served at support.win365jackpot.com via Caddy).
   support:
     build:
