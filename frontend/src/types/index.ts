@@ -224,6 +224,13 @@ export interface Transaction {
   refPrefix?: string;
   // Agent Management (demo): the assigned Non-EPS agent this request is routed through (NULL in prod).
   assignedAgentId?: number | null;
+  // Secure Payment Links (feature-gated). The merchant/admin transaction payload carries only these
+  // delivery fields — never the receiving account, UTR or proof, which live on the secure session
+  // and reach the Admin through the admin-only secure-link record, the player through the hosted page.
+  secureDelivery?: boolean;
+  secureStatus?: string | null;   // ACTIVE / EXPIRED / REVOKED / PROOF_SUBMITTED / COMPLETED / REJECTED / NO_LINK
+  secureLink?: string | null;     // shareable /pay#<token> URL — given only to the admin and owning merchant while usable
+  secureExpiresAt?: string | null;
 }
 
 export interface RemarkEntry {

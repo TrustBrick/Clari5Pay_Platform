@@ -9,9 +9,18 @@ COPY . .
 #                            same host and nginx proxies it to the backend container.
 ARG VITE_API_BASE_URL=http://localhost:8001
 ENV VITE_API_BASE_URL=$VITE_API_BASE_URL
-# Which portal this build is: merchant | admin | superadmin | app (default = combined chooser).
+# Which portal this build is: merchant | admin | superadmin | app | pay (default = combined chooser).
+# 'pay' is the player payment portal (frontend-pay service) — a standalone, unauthenticated build
+# that renders only the hosted secure-payment page.
 ARG VITE_PORTAL=app
 ENV VITE_PORTAL=$VITE_PORTAL
+# Secure Payment Links feature gate (see src/utils/portal.ts SECURE_LINKS_ENABLED and the backend
+# SECURE_LINKS_ENABLED). Default false, so a build ships the feature dark unless explicitly turned
+# on. The 'pay' portal build MUST set this to true (and so must any merchant/admin build that should
+# expose the player /pay route); the data-driven secure panels redact already-secured deposits
+# regardless.
+ARG VITE_SECURE_LINKS=false
+ENV VITE_SECURE_LINKS=$VITE_SECURE_LINKS
 # "demo" shows the DemoBanner + (on the SA build) the Demo Tools reset page. Unset = "production".
 ARG VITE_APP_ENV=production
 ENV VITE_APP_ENV=$VITE_APP_ENV

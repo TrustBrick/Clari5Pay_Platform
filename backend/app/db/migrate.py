@@ -42,6 +42,11 @@ _NEW_COLUMNS = [
     ("transactions", "admin_upi_id", "VARCHAR(64)"),
     # CARD deposits: the payment gateway link the Admin submits (Link Requested → Link Submitted).
     ("transactions", "payment_link", "VARCHAR(512)"),
+    # Secure Payment Links: set once when a deposit's receiving account is delivered by secure link
+    # (or delivery fails) and never cleared. Merchant redaction keys off it. (The secure_payment_*
+    # tables + the uq_secure_session_live partial-unique index are created by create_all on startup,
+    # so only this additive column on the existing transactions table needs reconciling here.)
+    ("transactions", "secure_delivery_at", "TIMESTAMP"),
     ("transactions", "utr", "VARCHAR(64)"),
     ("transactions", "notes", "TEXT"),
     ("transactions", "risk_analysis", "BOOLEAN DEFAULT FALSE NOT NULL"),

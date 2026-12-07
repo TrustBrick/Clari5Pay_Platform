@@ -4,6 +4,7 @@ import { fmt, typeLabel, depositTypeLabel, depositDetailLabel, memberLabel, DEPO
 import { Card, StatCard, Btn, Input, Sel, RiskBadge, StatusChart, LoadingScreen, Modal, Badge, BankNamesDatalist, CountUp, Skeleton, ReasonModal, Pager, SearchSelect, PhoneField, enterSubmit, CopyButton } from '../components/UI';
 import { Icon } from '../components/Icon';
 import { TxnTimeline, type TlStep } from '../components/TxnTimeline';
+import { SecureLinkSection } from '../components/SecureLink';
 import { IfscField } from '../components/IfscField';
 import { useIfscAutoFill } from '../utils/useIfscAutoFill';
 import { fireConfetti } from '../utils/confetti';
@@ -288,6 +289,11 @@ export const MerchantSlipModal: React.FC<{
     transactionAPI.getDetail(tx.id).then(d => { setImgs({ adminProof: d.adminProof, adminBankImage: d.adminBankImage, merchantProof: d.merchantProof, merchantProofs: d.merchantProofs }); setRecord(d); }).catch(()=>{});
   }, [tx.id]);
   const paymentLink = record.paymentLink || tx.paymentLink || '';
+  // Secure Payment Link deposit: the merchant never sees the receiving account and never pays here.
+  // They hold only the shareable link + status; the player pays on Clari5Pay's hosted page. The API
+  // already redacts the account/UTR/proof fields to null, so this flag only drives what the merchant
+  // SEES — the link section replaces the (empty) account block and the Pay/Submit-Proof step is gone.
+  const isSecure = !!(record.secureDelivery || tx.secureDelivery);
   // The reviewer's most recent Resubmit remark, shown while the request sits back with the operator.
   const resubmitReason = (tx.status === 'RESUBMITTED'
     ? [...(record.remarksHistory || [])].reverse().find(r => r.action === 'RESUBMITTED')?.remark
@@ -337,7 +343,9 @@ export const MerchantSlipModal: React.FC<{
     && (!SEND_TO_APPROVAL_ENABLED || !!approverId);
   // Slip submission applies to deposits awaiting the merchant's payment proof, or those a
   // Supervisor returned for resubmission (the Data Operator re-uploads the correct slip).
-  const canSubmitSlip = tx.type.startsWith('DEPOSIT') && (tx.status === 'ACCOUNT_SUBMITTED' || tx.status === 'RESUBMITTED');
+  // A secure deposit is paid on the hosted link, never by uploading a slip here — so the ordinary
+  // Pay / Submit-Proof step is hidden for it (the backend also refuses the /slip route for secure).
+  const canSubmitSlip = !isSecure && tx.type.startsWith('DEPOSIT') && (tx.status === 'ACCOUNT_SUBMITTED' || tx.status === 'RESUBMITTED');
   const adminLabel = tx.type.startsWith('DEPOSIT') ? 'Payment Details from Agent' : 'Payment Receipt from Agent';
 
   const submit = async () => {
@@ -424,10 +432,11 @@ export const MerchantSlipModal: React.FC<{
         </div>
       )}
       <div style={{ marginBottom:16 }}>
-        <p style={{ fontSize:11,fontWeight:800,color:T.textMuted,textTransform:'uppercase',letterSpacing:'0.05em',marginBottom:8 }}>{adminLabel}</p>
+        <p style={{ fontSize:11,fontWeight:800,color:T.textMuted,textTransform:'uppercase',letterSpacing:'0.05em',marginBottom:8 }}>{isSecure ? 'Deposit' : adminLabel}</p>
         <div style={{ background:T.canvas,borderRadius:10,padding:12 }}>
           <SlipRow k="Amount" v={fmt(tx.amount)} />
           <SlipRow k="Status" v={<Badge status={tx.status} type={tx.type} viewerRole="MERCHANT" approverRole={tx.approverRole} depositType={tx.depositType} />} />
+          {!isSecure && (<>
           {tx.adminUtr && <SlipRow k="UTR Number" v={tx.adminUtr} copy={tx.adminUtr} />}
           {/* Card — the payment gateway link the Admin submitted. The member pays through it, so
               the operator needs to hand it over: Copy Link puts it on the clipboard, Share Link
@@ -466,8 +475,14 @@ export const MerchantSlipModal: React.FC<{
           {/* Card carries a payment link, not an account — it prints its own waiting line above. */}
           {!isCard && !tx.adminUpiId && !tx.adminBankDetails && !imgs.adminProof && !bankImageSrc && !tx.hasAdminBankImage &&
             <p style={{ fontSize:12,color:T.textMuted,margin:0 }}>Awaiting updates from Agent.</p>}
+          </>)}
         </div>
 
+        {/* Secure Payment Link: the merchant's entire view of a secure deposit — link status, expiry
+            and the shareable URL. No receiving account, UTR or proof ever reaches them. */}
+        {isSecure && <SecureLinkSection tx={record} />}
+
+        {!isSecure && (<>
         {/* The Account Details Image uploaded on this deposit's receiving account (Account
             Management). For these deposits it is the ONLY account detail sent — the block above
             carries no bank name, account number, IFSC or UPI ID, because the server withholds all
@@ -485,6 +500,7 @@ export const MerchantSlipModal: React.FC<{
             <Btn size="sm" variant="ghost" onClick={downloadDetails}><Icon name="download" size={14} /> Download Bank Details Image</Btn>
           </div>
         )}
+        </>)}
       </div>
 
       {/* Already-submitted slip (read-only) */}

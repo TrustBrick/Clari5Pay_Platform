@@ -77,3 +77,23 @@ support.win365jackpot.com {
 		import realclientip
 	}
 }
+
+# ── Player payment portal (Secure Payment Links) — PREPARED, NOT ACTIVE ──
+# The hosted page a player opens from a /pay#<token> link, served by the frontend-pay container
+# (docker-compose.https.yml, `secure-links` profile). This block is deliberately COMMENTED OUT.
+# To enable (see docs/SECURE_LINKS_DEPLOYMENT.md):
+#   1. Add a DNS A record for pay.clari5pay.in → 13.127.94.68 (the prod EC2).
+#   2. Uncomment the site block below.
+#   3. Set the backend env SECURE_LINKS_ENABLED=true, SECURE_LINK_ENC_KEY=<fernet>,
+#      SECURE_LINK_BASE_URL=https://pay.clari5pay.in
+#   4. Start with the profile:
+#      docker compose -f docker-compose.prod.yml -f docker-compose.https.yml --profile secure-links up -d --build
+# Until all of that is done, Caddy serves exactly the portals above.
+#
+# pay.clari5pay.in {
+# 	import hardening
+# 	encode zstd gzip
+# 	reverse_proxy frontend-pay:3000 {
+# 		import realclientip
+# 	}
+# }

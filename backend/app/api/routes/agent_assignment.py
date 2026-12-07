@@ -44,6 +44,7 @@ from app.models.models import (
 from app.core.deps import get_current_user
 from app.schemas.schemas import AgentAssignmentCreate
 from app.api.routes.system_logs import record_agent_audit
+from app.services import secure_payments as securepay
 
 router = APIRouter(prefix="/api/transactions", tags=["agent-assignment"])
 
@@ -134,6 +135,10 @@ async def assign_agent(
         raise HTTPException(status_code=403, detail="Agent assignment requires a merchant operator role.")
     business = _business(current_user)
     tx = await _get_tx(db, ref, business)
+    # A deposit eligible for / delivered by a Secure Payment Link is never routed through an agent.
+    if securepay.is_secure(tx) or securepay.is_eligible(tx):
+        raise HTTPException(status_code=409,
+                            detail="A Secure Payment Link deposit cannot be routed through an agent.")
     base = _base_type(tx)
     allowed = ASSIGNER_ROLES.get(base, set()) | OVERSIGHT_ASSIGNER_ROLES
     role = str(current_user.merchant_role or "").upper()
