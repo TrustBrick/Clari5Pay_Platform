@@ -58,12 +58,12 @@ services:
   # `secure-links` compose profile, so an ordinary `docker compose -f docker-compose.prod.yml -f
   # docker-compose.https.yml up -d` does NOT start it and production is unchanged. Enabling it is a
   # deliberate, separately-approved step (see docs/SECURE_LINKS_DEPLOYMENT.md):
-  #   1. add the DNS A record pay.clari5pay.in → 13.127.94.68;
-  #   2. uncomment the pay.clari5pay.in site block in the Caddyfile (Caddy then issues TLS);
+  #   1. add the DNS A record pay.win365jackpot.com → 13.127.94.68;
+  #   2. uncomment the pay.win365jackpot.com site block in the Caddyfile (Caddy then issues TLS);
   #   3. set the backend env SECURE_LINKS_ENABLED=true, SECURE_LINK_ENC_KEY=<fernet key>,
-  #      SECURE_LINK_BASE_URL=https://pay.clari5pay.in;
+  #      SECURE_LINK_BASE_URL=https://pay.win365jackpot.com;
   #   4. start with the profile:  docker compose ... --profile secure-links up -d --build
-  frontend-pay:                      # pay.clari5pay.in — player payment page
+  frontend-pay:                      # pay.win365jackpot.com — player payment page
     profiles: ["secure-links"]
     build:
       context: ./frontend

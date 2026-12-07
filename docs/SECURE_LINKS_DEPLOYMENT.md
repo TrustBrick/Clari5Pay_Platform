@@ -25,15 +25,16 @@ unauthenticated **player** page and the `pay` portal build.
 
 Production currently has **no `frontend-pay` service** and no player hostname. To run the feature:
 
-1. **Player hostname: `pay.clari5pay.in`**
-   The player page is served from its own public hostname. It is referenced in three places
-   that must all use the same value:
-   - the backend env `SECURE_LINK_BASE_URL=https://pay.clari5pay.in` (the link the player receives
-     is `https://pay.clari5pay.in/pay#<token>`);
+1. **Player hostname: `pay.win365jackpot.com`**
+   The player page is served from its own public hostname — a new subdomain on the same apex
+   (`win365jackpot.com`) as the existing merchant / admin / sa / support portals. It is referenced
+   in three places that must all use the same value:
+   - the backend env `SECURE_LINK_BASE_URL=https://pay.win365jackpot.com` (the link the player
+     receives is `https://pay.win365jackpot.com/pay#<token>`);
    - the Caddy site block in `Caddyfile` (currently commented out, ready to uncomment);
    - DNS.
 
-2. **DNS.** Add an `A` record for `pay.clari5pay.in` pointing at the production EC2
+2. **DNS.** Add an `A` record for `pay.win365jackpot.com` pointing at the production EC2
    (`13.127.94.68`), exactly like the existing portal subdomains. Caddy needs the name to resolve to
    this host **before** it can obtain a certificate.
 
@@ -51,15 +52,15 @@ Production currently has **no `frontend-pay` service** and no player hostname. T
    ```
    SECURE_LINKS_ENABLED=true
    SECURE_LINK_ENC_KEY=<a Fernet key: python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())">
-   SECURE_LINK_BASE_URL=https://pay.clari5pay.in
+   SECURE_LINK_BASE_URL=https://pay.win365jackpot.com
    ```
    `SECURE_LINK_ENC_KEY` must be kept stable: rotating it invalidates every live link's sealed
    token (existing links stop resolving and must be reissued).
 
 ## Enable steps (deliberate, separately approved)
 
-1. Add the DNS `A` record `pay.clari5pay.in → 13.127.94.68`.
-2. In `Caddyfile`, uncomment the `pay.clari5pay.in` site block.
+1. Add the DNS `A` record `pay.win365jackpot.com → 13.127.94.68`.
+2. In `Caddyfile`, uncomment the `pay.win365jackpot.com` site block.
 3. Set the backend env vars above; keep `SECURE_LINK_ENC_KEY` in the secret store.
 4. Build + start the player portal with the compose profile:
    ```

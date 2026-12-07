@@ -53,6 +53,11 @@ app.add_middleware(
         "https://admin.win365jackpot.com",
         "https://sa.win365jackpot.com",
         "https://support.win365jackpot.com",
+        # Secure Payment Links player portal. The player page is served same-origin via Caddy, so
+        # browser requests normally do NOT trigger CORS; this entry is for out-of-band access from
+        # the player host (debug tools, proxy variants) and to keep the allowlist complete when the
+        # `frontend-pay` service is started with the `secure-links` compose profile.
+        "https://pay.win365jackpot.com",
         # Demo/UAT portals (separate EC2 + RDS; harmless to also allow here).
         "https://demo.win365jackpot.com",
         "https://demo-merchant.win365jackpot.com",
