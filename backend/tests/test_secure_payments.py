@@ -241,7 +241,9 @@ async def test_generate_link_produces_active_session(db):
 async def test_link_token_sealed_at_rest_and_recovered_for_url(db, monkeypatch):
     from cryptography.fernet import Fernet
     from app.core.config import settings
+    from app.core import secure_links as _sl
     monkeypatch.setattr(settings, "SECURE_LINK_ENC_KEY", Fernet.generate_key().decode())
+    monkeypatch.setattr(_sl, "_fernet_inst", None)
     monkeypatch.setattr(settings, "SECURE_LINK_BASE_URL", "https://demo-secure.win365jackpot.com")
     merchant = await _merchant(db); admin = await _admin(db); await _account(db, "ACC1")
     gen = await _generate(db, merchant, admin)
@@ -256,11 +258,14 @@ async def test_link_token_sealed_at_rest_and_recovered_for_url(db, monkeypatch):
 async def test_unrecoverable_token_yields_no_link_and_never_regenerates(db, monkeypatch):
     from cryptography.fernet import Fernet
     from app.core.config import settings
+    from app.core import secure_links as _sl
     monkeypatch.setattr(settings, "SECURE_LINK_ENC_KEY", Fernet.generate_key().decode())
+    monkeypatch.setattr(_sl, "_fernet_inst", None)
     merchant = await _merchant(db); admin = await _admin(db); await _account(db, "ACC1")
     gen = await _generate(db, merchant, admin)
     sealed, hash_before = gen.session.link_token, gen.session.token_hash
     monkeypatch.setattr(settings, "SECURE_LINK_ENC_KEY", Fernet.generate_key().decode())
+    monkeypatch.setattr(_sl, "_fernet_inst", None)
     assert svc.serialize_merchant(gen.session, gen.transaction)["link"] is None
     assert gen.session.link_token == sealed and gen.session.token_hash == hash_before
 
@@ -616,7 +621,7 @@ async def test_t_redacts_unconditionally_for_merchant(db):
 
 @pytest.mark.asyncio
 async def test_t_does_not_redact_for_admin(db):
-    """Admin annotation (redact=False, the default) preserves all fields."""
+    """Admin annotation (redact=False, the default) leaves secure-link-redactable fields visible."""
     merchant = await _merchant(db); admin = await _admin(db)
     await _account(db, "ACC1")
     gen = await _generate(db, merchant, admin)
@@ -624,17 +629,23 @@ async def test_t_does_not_redact_for_admin(db):
     gen.transaction.admin_utr = "UTR123"
     await db.flush()
     tx = (await db.execute(select(Transaction).where(Transaction.id == gen.transaction.id))).scalar_one()
-    # Admin view: redact=False keeps everything visible
+    # redact=False keeps the secure-link-redactable fields visible (contrast
+    # test_t_redacts_unconditionally_for_merchant). adminUtr is the clean signal: a secure link is only ever
+    # issued for an allocatable deposit — an Account Details Image type — so _t never emits the
+    # bank TEXT here regardless of redaction; the Admin sees it only via get_transaction_detail.
     await txr._annotate_secure_links(db, [tx], redact=False)
     d = txr._t(tx, full=False)
-    assert d["adminBankDetails"] == "HDFC Bank - 1234"
     assert d["adminUtr"] == "UTR123"
+    assert d["adminBankDetails"] is None  # withheld by the Account Details Image rule, not redaction
 
 
 @pytest.mark.asyncio
 async def test_t_does_not_redact_without_annotation(db):
     merchant = await _merchant(db)
-    tx = await _deposit(db, merchant, deposit_type="UPI")
+    # CASH is not an Account Details Image deposit type, so _t emits the bank TEXT. (For an
+    # allocatable type the text is withheld regardless of annotation — a separate rule — which
+    # would mask what this test is about.)
+    tx = await _deposit(db, merchant, deposit_type="CASH")
     tx.admin_bank_details = "HDFC Bank - 1234"
     await db.flush()
     # Reload from DB.
