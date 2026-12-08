@@ -26,6 +26,7 @@ KEY_B = Fernet.generate_key().decode()
 
 def _set_key(monkeypatch, key: str | None):
     monkeypatch.setattr(settings, "SECURE_LINK_ENC_KEY", key or "")
+    monkeypatch.setattr(sl, "_fernet_inst", None)
 
 
 # ── Hash lookup + constant-time compare ──────────────────────────────────────────────────────────

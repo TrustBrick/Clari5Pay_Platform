@@ -1,22 +1,30 @@
 """Secure Payment Link state machine — the one place that decides what a player may do.
 
-A secure link is bound 1:1 to a DEPOSIT_REQUEST transaction. The merchant creating it never sees
-bank details or proofs; the PLAYER opens the link, is shown the receiving account on a hosted page
-(device-bound, capped openings, TTL validity), and submits a UTR + screenshot. An Admin then
-manually verifies it. Every rule here is enforced server-side; the hosted page is only a view.
+A secure link is attached to an EXISTING deposit transaction after an Admin assigns the receiving
+bank account through the NORMAL deposit workflow (account_submit).  The merchant uses the standard
+Deposit Request form with an ordinary deposit type (UPI, IMPS, NEFT, RTGS, BANK); no separate
+"Secure Link" deposit type or creation endpoint exists.  When ``SECURE_LINKS_ENABLED`` is true and
+the Admin assigns a bank account to an eligible deposit, this module automatically creates a
+``SecurePaymentSession``, generates the link token, and moves the session to ACTIVE.
+
+The PLAYER opens the link, is shown the receiving account on a hosted page (device-bound, capped
+openings, TTL validity), and submits a UTR + screenshot.  An Admin reviews proof and
+approves/rejects through the NORMAL deposit transaction screens.
 
 Design points worth stating:
 
-* **Bank details live on the session, not the transaction.** `account_snapshot` is returned only
+* **Bank details live on the session, not the transaction.** ``account_snapshot`` is returned only
   to the player (after activation) and to Admins — never through any merchant-facing serializer —
   which is what makes "the merchant never sees bank details" a property of the data model rather
   than of remembering to redact in every endpoint.
-* **An opening is a payment-page ACTIVATION on the bound device, not an HTTP GET.** `validate` is
+* **An opening is a payment-page ACTIVATION on the bound device, not an HTTP GET.** ``validate`` is
   a safe read that never counts (so link previews and refreshes of the status page don't burn an
-  opening). Counting happens only in `activate`, under a row lock, with a refresh-debounce window
-  so a genuine page refresh reuses the current opening instead of consuming a new one.
+  opening).  Counting happens only in ``activate``, under a row lock, with a refresh-debounce
+  window so a genuine page refresh reuses the current opening instead of consuming a new one.
 * **Terminal states reject everything.** Once expired, revoked, completed, rejected, or once proof
   has been submitted, no further bank-detail access is possible.
+* **Secure Bank Distribution is READ-ONLY monitoring.** All mutations (account selection, revoke,
+  replace, verify) happen through the normal deposit transaction endpoints, never through SBD.
 """
 from __future__ import annotations
 
@@ -125,74 +133,72 @@ async def notify_admins(db: AsyncSession, message: str, icon: str = "🔗") -> N
         db.add(Notification(user_id=uid, message=message, icon=icon))
 
 
-# ── Create (merchant: deposit request only — NO account, NO link yet) ──────────────────────────
+# ── Deposit-type eligibility ─────────────────────────────────────────────────────────────────────
+# Only Bank/UPI rail deposits receive a secure link.  CDM, Card, Cash and Crypto are excluded.
+from app.services.deposit_allocation import ALLOCATABLE_DEPOSIT_TYPES  # UPI, BANK, IMPS, NEFT, RTGS
+
+SECURE_LINK_ELIGIBLE_TYPES = set(t.upper() for t in ALLOCATABLE_DEPOSIT_TYPES)
+
+
+def is_eligible_for_secure_link(tx: Transaction) -> bool:
+    """True when this deposit should receive a secure link on account assignment."""
+    if not settings.secure_links_enabled:
+        return False
+    if not tx.type.value.startswith("DEPOSIT"):
+        return False
+    dep = (tx.deposit_type or "").upper()
+    return dep in SECURE_LINK_ELIGIBLE_TYPES
+
+
+# ── Generate a link for an EXISTING deposit (called from account_submit) ─────────────────────
 @dataclass
-class CreateResult:
+class GenerateResult:
     session: SecurePaymentSession
-    transaction: Transaction
+    raw_token: str
 
 
-async def create_session(
-    db: AsyncSession, *, merchant: User, player_reference: str, amount: float,
-    max_openings: int,
-) -> CreateResult:
-    """Create the deposit transaction + a PENDING_ACCOUNT session.
+async def generate_link_for_deposit(
+    db: AsyncSession, tx: Transaction, account: AccountMaster, *, admin: User,
+    ttl_minutes: int, max_openings: int,
+) -> GenerateResult:
+    """Create a SecurePaymentSession and generate the link for a deposit that just had its
+    receiving bank account assigned through the normal ``account_submit`` flow.
 
-    No receiving account is chosen and NO link is generated here: an Admin must select the account
-    first (see :func:`select_account`). The merchant only supplies the player reference and amount.
+    The deposit's own ``deposit_type`` is PRESERVED (UPI, IMPS, etc.) — no ``SECURE_LINK`` type is
+    written.  The session starts ACTIVE with the link ready to share.
     """
-    # Lazy imports to avoid a circular import (transactions/deposit_allocation import services).
-    from app.api.routes.transactions import _next_ref, _ist_now
-
-    player_reference = (player_reference or "").strip()
-    if not player_reference:
-        raise SecureLinkError(400, "bad_request", "A player reference is required.")
-    if amount is None or amount < 1:
-        raise SecureLinkError(400, "bad_request", "Amount must be greater than 0.")
-
-    now = _ist_now()
-    tx = Transaction(
-        ref="TEMP",
-        type=TxType.DEPOSIT_REQUEST,
-        amount=amount,
-        status=TxStatus.ACCOUNT_REQUESTED,
-        merchant_id=merchant.id,
-        merchant_name=merchant.name,
-        tx_date=now.date(),
-        tx_time=now.strftime("%H:%M:%S"),
-        deposit_type="SECURE_LINK",
-        member_name=player_reference,
-        member_id=player_reference,
-        creator_username=merchant.username,
-        creator_role=merchant.merchant_role,
-        agent_code=merchant.merchant_code,
-    )
-    db.add(tx)
-    await db.flush()
-    tx.ref = await _next_ref(db, "DEP", merchant.pay_in)
+    player_reference = (tx.member_name or tx.member_id or tx.ref or "").strip()
+    raw_token = sl.new_token()
+    now = datetime.utcnow()
 
     session = SecurePaymentSession(
         transaction_id=tx.id,
-        merchant_id=merchant.id,
+        merchant_id=tx.merchant_id,
         player_reference=player_reference,
-        amount=amount,
-        token_hash=None,
-        status=PENDING_ACCOUNT,
+        amount=tx.amount,
+        account_ref=account.reference_number,
+        account_snapshot=json.dumps(_snapshot(account)),
+        token_hash=sl.hash_value(raw_token),
+        link_token=sl.encrypt_token(raw_token),
+        status=ACTIVE,
         opening_count=0,
         max_openings=max_openings,
-        created_at=datetime.utcnow(),
-        expires_at=None,
+        device_hash=None,
+        csrf_secret=None,
+        created_at=now,
+        expires_at=now + timedelta(minutes=ttl_minutes),
     )
     db.add(session)
     await db.flush()
-    await log_access(db, session, EV_REQUEST, detail=f"Deposit request for {player_reference}")
+    await log_access(db, session, EV_REQUEST, detail=f"Deposit {tx.ref} for {player_reference}")
+    await log_access(db, session, EV_ACCOUNT, detail=f"{account.reference_number} · {account.bank_name}")
+    await log_access(db, session, EV_GENERATED, detail=f"Link generated for {player_reference}")
     await notify_admins(
-        db, f"Secure deposit request awaiting account selection · {tx.ref} · "
-            f"{tx.merchant_name} · Player {player_reference} · ₹{amount:,.0f}", "🏦")
-    return CreateResult(session=session, transaction=tx)
+        db, f"Secure link generated · {tx.ref} · {tx.merchant_name} · "
+            f"Player {player_reference} · ₹{tx.amount:,.0f}", "🔗")
+    return GenerateResult(session=session, raw_token=raw_token)
 
 
-# ── Eligible receiving accounts (Admin selection list) ───────────────────────────────────────
 def _snapshot(account: AccountMaster) -> dict:
     return {
         "bankName": account.bank_name,
@@ -205,137 +211,40 @@ def _snapshot(account: AccountMaster) -> dict:
     }
 
 
-async def list_eligible_accounts(db: AsyncSession, amount: float) -> list[dict]:
-    """Receiving accounts an Admin may choose for a request of ``amount``. Each row reports whether
-    it is eligible (ACTIVE with enough remaining daily credit) and, if not, why — so the Admin sees
-    the full picture and the UI can disable the ineligible ones. Account numbers are masked."""
-    from app.services import deposit_allocation as alloc
-    accounts = (await db.execute(select(AccountMaster).order_by(AccountMaster.id))).scalars().all()
-    used = await alloc.credit_used_today(db, [a.reference_number for a in accounts])
-    out = []
-    for a in accounts:
-        active = (a.status or "").upper() == "ACTIVE"
-        remaining = alloc.remaining_credit(a, used.get(a.reference_number, 0.0))
-        eligible = active and remaining >= alloc._money(amount)
-        reason = "" if eligible else ("Account is not active" if not active
-                                      else f"Insufficient remaining daily credit (₹{remaining:,.0f})")
-        out.append({
-            "accountRef": a.reference_number,
-            "bankName": a.bank_name,
-            "accountName": a.account_name,
-            "accountNumberMasked": _mask(a.account_number),
-            "ifsc": a.ifsc_code,
-            "status": a.status,
-            "remainingCredit": remaining,
-            "eligible": eligible,
-            "reason": reason,
-        })
-    return out
+# ── Reissue (revoke + generate a new link, called from the deposit's account_submit) ────────
+async def reissue_link(
+    db: AsyncSession, tx: Transaction, account: AccountMaster, *, admin: User,
+    reason: str | None, ttl_minutes: int, max_openings: int,
+) -> GenerateResult:
+    """Revoke any ACTIVE session for this deposit and generate a fresh one with the newly assigned
+    account.  Called when the Admin re-assigns an account on a deposit that already has a link."""
+    existing = await get_active_session_for_tx(db, tx.id)
+    if existing is not None:
+        await revoke(db, existing, by=admin.name, reason=reason or "replaced by account reassignment")
+        await log_access(db, existing, EV_REPLACED, detail=(reason or "account reassigned")[:255])
+    return await generate_link_for_deposit(db, tx, account, admin=admin,
+                                           ttl_minutes=ttl_minutes, max_openings=max_openings)
 
 
-def _mask(acc: str | None) -> str:
-    s = (acc or "").strip()
-    return ("•" * max(0, len(s) - 4) + s[-4:]) if len(s) > 4 else s
-
-
-async def _validate_account(db: AsyncSession, account_ref: str, amount: float) -> AccountMaster:
-    """Load and validate the Admin-selected account: it must exist, be ACTIVE and have enough
-    remaining daily credit for the amount. Raises SecureLinkError otherwise.
-
-    The account row is taken under a ``SELECT ... FOR UPDATE`` lock so that two Admins selecting the
-    SAME account for different requests at the same time serialize here: the second reads the first's
-    reservation in ``credit_used_today`` (the deposit is already tagged with ``admin_ref``) and is
-    refused if the remaining capacity no longer covers the amount. The lock is a no-op on SQLite and
-    honoured on PostgreSQL. Atomic capacity reservation, not a read-then-write race.
-    """
-    from app.services import deposit_allocation as alloc
-    ref = (account_ref or "").strip()
-    if not ref:
-        raise SecureLinkError(400, "bad_request", "Select a receiving account.")
-    account = (await db.execute(
-        select(AccountMaster).where(AccountMaster.reference_number == ref).with_for_update()
+# ── Lookup helpers ──────────────────────────────────────────────────────────────────────────────
+async def get_active_session_for_tx(db: AsyncSession, tx_id: int) -> Optional[SecurePaymentSession]:
+    """Return the most recent non-terminal session for a transaction, or None."""
+    return (await db.execute(
+        select(SecurePaymentSession)
+        .where(SecurePaymentSession.transaction_id == tx_id,
+               SecurePaymentSession.status.notin_(list(TERMINAL)))
+        .order_by(SecurePaymentSession.id.desc())
     )).scalar_one_or_none()
-    if account is None:
-        raise SecureLinkError(404, "no_account", "The selected account was not found.")
-    if (account.status or "").upper() != "ACTIVE":
-        raise SecureLinkError(409, "account_inactive", "The selected account is not active.")
-    used = (await alloc.credit_used_today(db, [ref])).get(ref, 0.0)
-    if alloc.remaining_credit(account, used) < alloc._money(amount):
-        raise SecureLinkError(
-            409, "account_capacity",
-            "The selected account does not have enough remaining daily credit for this amount.")
-    return account
 
 
-# ── Admin: select the account + generate the link ──────────────────────────────────────────────
-async def select_account(
-    db: AsyncSession, session: SecurePaymentSession, *, account_ref: str, admin: User,
-    ttl_minutes: int,
-) -> str:
-    """Bind the Admin-selected account to a PENDING_ACCOUNT session and generate the secure link.
-    MUST be called with the session row locked. Returns the raw link token (used to build the URL).
-
-    The session must still be PENDING_ACCOUNT — the status check under the lock is what stops two
-    Admins assigning conflicting accounts: the second finds it already ACTIVE and is rejected.
-    """
-    if session.status != PENDING_ACCOUNT:
-        raise SecureLinkError(
-            409, "already_selected",
-            "An account has already been selected for this request. Revoke and replace it instead.")
-    account = await _validate_account(db, account_ref, session.amount)
-
-    raw_token = sl.new_token()
-    session.account_ref = account.reference_number
-    session.account_snapshot = json.dumps(_snapshot(account))
-    session.token_hash = sl.hash_value(raw_token)
-    # Store the recoverable copy SEALED at rest; the hash above stays the authoritative lookup key.
-    session.link_token = sl.encrypt_token(raw_token)
-    session.status = ACTIVE
-    session.created_at = datetime.utcnow()
-    session.expires_at = datetime.utcnow() + timedelta(minutes=ttl_minutes)
-    # Also stamp the receiving account on the transaction's own allocation fields (admin-visible,
-    # NOT merchant-visible — the merchant serializer never returns them for a SECURE_LINK row).
-    tx = await _tx(db, session)
-    if tx is not None:
-        tx.admin_ref = account.reference_number
-        tx.approved_by = admin.name
-        # Restore the deposit to its awaiting-payment state (a prior revoke during a replace may
-        # have cancelled it); never override a finalised deposit.
-        if tx.status not in (TxStatus.DEPOSITED, TxStatus.REJECTED):
-            tx.status = TxStatus.ACCOUNT_REQUESTED
-    await log_access(db, session, EV_ACCOUNT, detail=f"{account.reference_number} · {account.bank_name}")
-    await log_access(db, session, EV_GENERATED, detail=f"Link generated for {session.player_reference}")
-    return raw_token
-
-
-async def replace(
-    db: AsyncSession, old_session: SecurePaymentSession, *, account_ref: str, admin: User,
-    reason: str | None, ttl_minutes: int,
-) -> tuple[SecurePaymentSession, str]:
-    """Revoke ``old_session`` and create a fresh session for the SAME deposit with a newly selected
-    account. The original session and its access log are preserved (separate audit histories);
-    the new session gets its own token, device binding and opening counter."""
-    if old_session.status in (COMPLETED, REJECTED):
-        raise SecureLinkError(409, "terminal", "This deposit is already finalised.")
-    await revoke(db, old_session, by=admin.name, reason=reason or "replaced by a new link")
-    await log_access(db, old_session, EV_REPLACED, detail=(reason or "superseded")[:255])
-    new_session = SecurePaymentSession(
-        transaction_id=old_session.transaction_id,
-        merchant_id=old_session.merchant_id,
-        player_reference=old_session.player_reference,
-        amount=old_session.amount,
-        token_hash=None,
-        status=PENDING_ACCOUNT,
-        opening_count=0,
-        max_openings=old_session.max_openings,
-        created_at=datetime.utcnow(),
-        expires_at=None,
-    )
-    db.add(new_session)
-    await db.flush()
-    raw_token = await select_account(db, new_session, account_ref=account_ref, admin=admin,
-                                     ttl_minutes=ttl_minutes)
-    return new_session, raw_token
+async def get_session_for_tx(db: AsyncSession, tx_id: int) -> Optional[SecurePaymentSession]:
+    """Return the most recent session (any status) for a transaction, or None."""
+    return (await db.execute(
+        select(SecurePaymentSession)
+        .where(SecurePaymentSession.transaction_id == tx_id)
+        .order_by(SecurePaymentSession.id.desc())
+        .limit(1)
+    )).scalar_one_or_none()
 
 
 # ── Lookup + expiry sweep ───────────────────────────────────────────────────────────────────────
@@ -559,9 +468,8 @@ async def submit_proof(
 
 # ── Admin actions ────────────────────────────────────────────────────────────────────────────────
 async def revoke(db: AsyncSession, session: SecurePaymentSession, *, by: str, reason: Optional[str]) -> None:
-    if session.status in TERMINAL and session.status != PROOF_SUBMITTED:
-        # Already finished; revoking a completed/expired link is a no-op beyond recording intent.
-        pass
+    if session.status in (COMPLETED, REJECTED):
+        raise SecureLinkError(400, "bad_request", "Cannot revoke a completed or rejected session.")
     session.status = REVOKED
     session.revoked_at = datetime.utcnow()
     session.revoked_by = by
@@ -575,6 +483,8 @@ async def verify(
 ) -> None:
     """Approve (→ deposit DEPOSITED, session COMPLETED) or reject (→ deposit REJECTED, session
     REJECTED). A rejection remark is mandatory (checked here as well as in the route)."""
+    if session.status != PROOF_SUBMITTED:
+        raise SecureLinkError(400, "bad_request", f"Cannot verify a session in {session.status} state.")
     decision = (decision or "").lower()
     tx = await _tx(db, session)
     if decision == "approve":
@@ -657,10 +567,7 @@ def serialize_public(session: SecurePaymentSession) -> dict:
 
 
 def _link(session: SecurePaymentSession) -> Optional[str]:
-    """The player URL, rebuilt by decrypting the recoverable token. None while PENDING_ACCOUNT (no
-    token yet) AND when the sealed copy cannot be opened (missing/rotated key or tampered ciphertext)
-    — in that case the merchant/Admin sees no link and an Admin must reissue; a token is NEVER
-    silently regenerated here (the lookup hash and device binding would no longer match)."""
+    """The player URL, built by decrypting the stored token. None when no link exists."""
     if not session.link_token:
         return None
     raw = sl.decrypt_token(session.link_token)

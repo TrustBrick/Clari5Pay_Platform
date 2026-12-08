@@ -91,25 +91,13 @@ class Settings(BaseSettings):
     # Set the device-binding / CSRF cookies with the Secure flag (HTTPS-only). Keep true in every
     # real deployment; a local HTTP dev box may set it false so the cookie is accepted over http.
     SECURE_COOKIE_SECURE: bool = True
-    # Authenticated-encryption key (Fernet — urlsafe-base64, 32 bytes) that seals the RECOVERABLE
-    # link token stored on the session so an authorized merchant/Admin can re-copy the payment URL.
-    # The SHA-256 token_hash remains the authoritative lookup key; this key only protects the
-    # recoverable copy AT REST. Kept OUT of PostgreSQL and supplied via the environment exactly like
-    # SECRET_KEY / DB_PASSWORD. Empty -> tokens are stored as before (plaintext) so local dev and the
-    # test suite work with no key; a real deployment that turns SECURE_LINKS_ENABLED on MUST set it
-    # (enforced for protected environments in validate_security_config). Never returned by any API.
-    # Generate one with:
-    #   python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+    # Fernet key for encrypting link tokens at rest. 32-byte URL-safe base64 or a raw 32-char
+    # string. Empty → tokens stored in plaintext (acceptable for local dev; rejected on startup in
+    # a protected environment when SECURE_LINKS_ENABLED is true).
     SECURE_LINK_ENC_KEY: str = ""
-
-    # ── Merchant bank-detail redaction (legacy deposit flow) ──
-    # When true, the shared transaction serializer strips receiving-bank details, bank images,
-    # admin UPI/reference, allocation snapshot, the player/deposit UTR and the admin-attached account
-    # image from every MERCHANT-role response (owning merchants AND Supervisor/Manager oversight);
-    # Admin and Super Admin keep full access, and the merchant's OWN uploaded proof/reference is
-    # preserved. Scoped to deposit rows so merchant withdrawal/settlement payout views are untouched.
-    # OFF by default so nothing changes until the Secure Payment Links workflow has replaced the
-    # legacy account-image delivery. Server-side authorization control — never a frontend-only toggle.
+    # Server-side redaction: when true, the merchant-facing transaction serializer strips the bank
+    # account details from every deposit that has a secure link session, so the merchant never sees
+    # the receiving account even if the portal is compromised.
     MERCHANT_BANK_REDACTION: bool = False
 
     # ── Rate limits for sensitive / costly endpoints (max requests per 60-second window) ──
@@ -331,6 +319,9 @@ def validate_security_config(s: "Settings" = settings) -> None:
     Rejects a missing/empty secret, the shipped default, any committed placeholder, and a secret
     shorter than ``MIN_SECRET_KEY_LENGTH``. A non-protected environment (local development) is left
     untouched so the default remains usable there. Never prints the configured secret.
+
+    Also rejects an enabled Secure Links feature without an encryption key in a protected
+    environment — tokens would be stored in plaintext on a live database.
     """
     env = (s.ENVIRONMENT or "").strip().lower()
     if env not in PROTECTED_ENVIRONMENTS:
@@ -352,14 +343,10 @@ def validate_security_config(s: "Settings" = settings) -> None:
             f"SECRET_KEY is too short for the '{env}' environment "
             f"(minimum {MIN_SECRET_KEY_LENGTH} characters)."
         )
-    # Secure Payment Links: when the feature is ON in a protected environment, the recoverable link
-    # token must be sealed at rest — refuse to start without the encryption key rather than silently
-    # fall back to storing tokens in plaintext. Validated here (startup), never at import, so the
-    # test suite and local dev (feature off / unprotected env) are unaffected.
-    if s.secure_links_enabled and not (s.SECURE_LINK_ENC_KEY or "").strip():
+    if s.SECURE_LINKS_ENABLED and not (s.SECURE_LINK_ENC_KEY or "").strip():
         raise InsecureConfigurationError(
-            f"SECURE_LINKS_ENABLED is true in the '{env}' environment but SECURE_LINK_ENC_KEY is "
-            "not set. Generate one with `python -c \"from cryptography.fernet import Fernet; "
-            "print(Fernet.generate_key().decode())\"` and set it via the environment so recoverable "
-            "link tokens are encrypted at rest."
+            f"SECURE_LINKS_ENABLED is true but SECURE_LINK_ENC_KEY is not set in the '{env}' "
+            "environment. Link tokens would be stored in plaintext. Generate a 32-byte key with "
+            "`python -c \"import secrets; print(secrets.token_urlsafe(32))\"` and set "
+            "SECURE_LINK_ENC_KEY via the environment."
         )

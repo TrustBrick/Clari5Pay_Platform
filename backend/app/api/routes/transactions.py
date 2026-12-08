@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, or_, and_, case, func, text, literal, union_all, update
 from app.db.session import get_db
-from app.models.models import Transaction, TxType, TxStatus, User, UserRole, Notification, MerchantBankAccount, AccountTransaction, AdminUpi, AuditLog, AccountMaster, AgentTransaction, DepositAllocation, DepositAccountOverride, WithdrawalAllocation, WithdrawalPayoutLeg
+from app.models.models import Transaction, TxType, TxStatus, User, UserRole, Notification, MerchantBankAccount, AccountTransaction, AdminUpi, AuditLog, AccountMaster, AgentTransaction, DepositAllocation, DepositAccountOverride, WithdrawalAllocation, WithdrawalPayoutLeg, SecurePaymentSession
 from app.models.archive_models import ArchivedFile  # 14-day archive manifest (isolated registry)
 from app.core.deps import (
     get_current_user, get_current_admin, get_current_super_admin, get_transactions_overseer,
@@ -29,6 +29,7 @@ from app.services import cdm_capacity
 from app.services import automation_mode
 from app.services import member_account as macct
 from app.services import withdrawal_allocation as walloc
+from app.services import secure_payments as svc_secure
 from app.core.cache import cache_delete, cached_json
 from app.core.uploads import IMAGE_TYPES, IMAGE_PDF_TYPES
 from app.core import storage
@@ -1082,50 +1083,20 @@ def _t(t: Transaction, full: bool = True, *, redact_bank: bool = False) -> dict:
         "assignedAgentId": t.assigned_agent_id,
         "remarksHistory": (json.loads(t.remarks_history) if t.remarks_history else []),
     }
-    # ── Secure Payment Link rows: hard-redact every receiving-account / proof / UTR field ──
-    # For a SECURE_LINK deposit the receiving account, the player's payment proof and the UTR live
-    # ONLY on the secure-payment session. They must never surface through this shared transaction
-    # serializer — which both the merchant and the Admin's "All Transactions" page read. The Admin's
-    # authoritative view is the dedicated Secure Bank Distribution API (serialize_admin); this
-    # endpoint shows the merchant status only, exactly as the feature requires. `admin_ref` stays on
-    # the row for daily-credit accounting but is never emitted here.
-    if (t.deposit_type or "").upper() == "SECURE_LINK":
-        for _k in ("bank", "accountHolder", "accountNumber", "ifsc", "adminRef", "adminBankDetails",
-                   "adminBankImage", "adminUpiId", "allocationSnapshot", "merchantProof",
-                   "merchantProofs", "merchantRef", "adminProof", "adminProofs", "utr", "adminUtr"):
-            out[_k] = None
-        out["hasAdminBankImage"] = False
-    # ── Merchant bank-detail redaction (MERCHANT_BANK_REDACTION) — legacy deposit flow ──
-    # Policy: a MERCHANT (owner OR Supervisor/Manager oversight) must never receive the RECEIVING
-    # bank account the Admin assigned for a deposit — its details card, its image, the receiving
-    # UPI/reference, the allocation snapshot, the Admin-attached bank-details image, or the Admin's
-    # CDM verification record (which names the receiving account/credit ref). Applied SERVER-SIDE
-    # here (never trusted to the React layer) and scoped to DEPOSIT rows.
-    #
-    # Redacted (DEPOSIT only), because each is RECEIVING-account or ADMIN-VERIFICATION data:
-    #   * adminRef / adminBankDetails / adminBankImage / adminUpiId / allocationSnapshot — the
-    #     Admin-assigned receiving account and its image.
-    #   * adminProof / adminProofs — the Admin-attached bank-details image / verification proof.
-    #   * cdmVerification — the Admin's CDM verification record (names the receiving account/credit ref).
-    #   * adminUtr — the Admin's deposit-verification UTR (bank-credit reference the Admin records at
-    #     Mark-Deposited). It is Admin verification data; a merchant must never see it ON A DEPOSIT.
-    #     Deposit-scoped, so a withdrawal/settlement's adminUtr (the payout UTR the merchant is
-    #     entitled to as proof of payment) is untouched.
-    #
-    # Deliberately NOT redacted, because these are NOT receiving/admin data:
-    #   * bank / accountHolder / accountNumber / ifsc / accountType* / accountProfile / senderUpiId
-    #     — on a deposit these are the MEMBER/sender account the merchant themselves submitted at
-    #     creation (see POST /deposit); account-submit never writes them. Hiding the merchant's own
-    #     input is neither required by the policy nor desirable.
-    #   * merchantProof(s) / merchantRef — the merchant's OWN uploaded payment slip/reference.
-    #   * utr — the merchant's OWN payment reference, supplied at POST /deposit. The PLAYER's secure-
-    #     link UTR is never written to the transaction row (it lives on the secure-payment session,
-    #     Admin-only via serialize_admin), so there is no player UTR here to leak.
-    #   * paymentLink — the Card gateway link the merchant needs to collect payment.
-    # (A SECURE_LINK deposit is already fully redacted above, regardless of this flag; and a
-    # merchant's withdrawal/settlement payout view is untouched because this is DEPOSIT-scoped.)
-    # `redact_bank` is set by the caller only for a merchant-role viewer; Admin/Super Admin get full
-    # data.
+    # ── Secure link info (pre-annotated by callers via _annotate_secure_links) ──
+    sl_info = getattr(t, '_secure_link_info', None)
+    if sl_info is not None:
+        out["secureLinkId"] = sl_info.get("id")
+        out["secureLinkStatus"] = sl_info.get("status")
+        out["secureLinkUrl"] = sl_info.get("url")
+        if sl_info.get("redact"):
+            for _k in ("adminBankDetails", "adminBankImage", "adminUpiId",
+                        "adminRef", "allocationSnapshot", "adminUtr",
+                        "adminProof", "adminProofs", "utr",
+                        "rejectReason", "processedBy", "approvedBy"):
+                out[_k] = None
+            out["hasAdminBankImage"] = False
+    # ── Merchant bank-detail redaction (MERCHANT_BANK_REDACTION) ──
     if redact_bank and (getattr(t.type, "value", str(t.type)) or "").upper().startswith("DEPOSIT"):
         for _k in ("adminRef", "adminBankDetails", "adminBankImage", "adminUpiId",
                    "adminProof", "adminProofs", "allocationSnapshot", "cdmVerification", "adminUtr"):
@@ -1134,18 +1105,40 @@ def _t(t: Transaction, full: bool = True, *, redact_bank: bool = False) -> dict:
     return out
 
 
-# Set by the merchant-reachable endpoints: redact receiving-bank data for a merchant-role viewer
-# when the feature flag is on. Admin / Super Admin always receive full details.
 def _redact_bank_for(user: User) -> bool:
     return bool(settings.MERCHANT_BANK_REDACTION) and user.role == UserRole.MERCHANT
 
 
 def _tx_for(tx: Transaction, user: User, *, full: bool = True) -> dict:
-    """Serialize a single transaction for the RESPONSE a given user receives, applying the
-    MERCHANT_BANK_REDACTION policy (no-op for Admin/Super Admin and for non-deposit rows). Used by
-    every merchant-reachable mutation endpoint so a merchant never gets the receiving account back
-    in a 200 payload."""
     return _t(tx, full=full, redact_bank=_redact_bank_for(user))
+
+
+async def _annotate_secure_links(db: AsyncSession, txs: list[Transaction], *, redact: bool = False) -> None:
+    if not settings.secure_links_enabled:
+        return
+    tx_ids = [tx.id for tx in txs]
+    if not tx_ids:
+        return
+    from app.core import secure_links as sl
+    rows = (await db.execute(
+        select(SecurePaymentSession.transaction_id, SecurePaymentSession.id,
+               SecurePaymentSession.status, SecurePaymentSession.link_token)
+        .where(SecurePaymentSession.transaction_id.in_(tx_ids))
+        .order_by(SecurePaymentSession.id.desc())
+    )).all()
+    by_tx: dict[int, dict] = {}
+    for r in rows:
+        if r.transaction_id not in by_tx:
+            raw = sl.decrypt_token(r.link_token) if r.link_token else None
+            url = None
+            if raw:
+                base = (settings.SECURE_LINK_BASE_URL or "").rstrip("/")
+                url = f"{base}/pay/{raw}"
+            by_tx[r.transaction_id] = {"id": r.id, "status": r.status, "url": url, "redact": redact}
+    for tx in txs:
+        info = by_tx.get(tx.id)
+        if info:
+            tx._secure_link_info = info
 
 
 # The heavy proof/slip image columns (merchant_proof/merchant_proofs/admin_proof/admin_bank_image)
@@ -1355,7 +1348,9 @@ async def get_my_transactions(
     ).order_by(Transaction.created_at.desc())
     result = await db.execute(_paginate(stmt, limit, offset))
     _rb = _redact_bank_for(current_user)
-    return [_t(t, full=False, redact_bank=_rb) for t in result.scalars().all()]
+    txs = list(result.scalars().all())
+    await _annotate_secure_links(db, txs, redact=True)
+    return [_t(t, full=False, redact_bank=_rb) for t in txs]
 
 
 @router.get("/all")
@@ -1476,7 +1471,7 @@ def _apply_paged_filters(stmt, *, search=None, ref=None, member_id=None,
 
 async def _paged_response(db: AsyncSession, base_stmt, order_by, page: int | None,
                           page_size: int | None, *, cursor: str | None = None,
-                          redact_bank: bool = False) -> dict:
+                          redact_bank: bool = False, redact_secure: bool = False) -> dict:
     """Run COUNT(*) over the filtered set, then fetch one ordered page. The heavy image
     columns are deferred on the model, so neither query drags them across the wire.
 
@@ -1505,7 +1500,9 @@ async def _paged_response(db: AsyncSession, base_stmt, order_by, page: int | Non
         select(func.count()).select_from(base_stmt.subquery())
     )).scalar() or 0)
     stmt = base_stmt.order_by(*order_by).offset((page - 1) * page_size).limit(page_size)
-    rows = (await db.execute(stmt)).scalars().all()
+    rows = list((await db.execute(stmt)).scalars().all())
+    if redact_secure:
+        await _annotate_secure_links(db, rows, redact=True)
     total_pages = (total + page_size - 1) // page_size if page_size else 0
     return {
         "items": [_t(t, full=False, redact_bank=redact_bank) for t in rows],
@@ -1581,7 +1578,7 @@ async def get_my_transactions_paged(
         amount_min=amount_min, amount_max=amount_max, tx_class=tx_class,
     )
     return await _paged_response(db, stmt, (Transaction.created_at.desc(),), page, page_size,
-                                 redact_bank=_redact_bank_for(current_user))
+                                 redact_bank=_redact_bank_for(current_user), redact_secure=True)
 
 
 # ─── Merchant member-grouped aggregation (server-side) ───────────────────────────
@@ -1842,7 +1839,7 @@ async def get_my_member_transactions(
         datetime_from=datetime_from, datetime_to=datetime_to,
     )
     return await _paged_response(db, stmt, (Transaction.created_at.desc(),), page, page_size,
-                                 redact_bank=_redact_bank_for(current_user))
+                                 redact_bank=_redact_bank_for(current_user), redact_secure=True)
 
 
 @router.get("/all/paged")
@@ -1920,6 +1917,8 @@ async def get_transaction_detail(
     # Management already shows them — and every other viewer, the owning merchant included, sees
     # them masked, which is the platform's existing rule for a payout account.
     _rb = _redact_bank_for(current_user)
+    archived = await _archived_key_map(db, tx.id)
+    await _annotate_secure_links(db, [tx], redact=(current_user.role == UserRole.MERCHANT))
     payload = await _with_payout_legs(
         db, tx, unmask=current_user.role in (UserRole.ADMIN, UserRole.SUPER_ADMIN), redact_bank=_rb)
     payload.update({k: v for k, v in _t(tx, full=True, redact_bank=_rb).items() if k not in payload})
@@ -4143,26 +4142,52 @@ async def _account_submit(
     tx.status = TxStatus.ACCOUNT_SUBMITTED
     tx.approved_by = actor.name
     await db.flush()
-    # The deliberate limit override, journalled AFTER the assignment is flushed (so the deposit now
-    # counts against the account and the snapshot's "used before" is genuinely before) but with the
-    # pre-assignment figures captured at validation. Admin-only; nothing here reaches the merchant.
     if override_cap is not None:
         await _record_deposit_override(db, tx, override_cap, actor, override_reason or "")
+    _secure_result = None
+    if svc_secure.is_eligible_for_secure_link(tx) and ref:
+        account = (await db.execute(
+            select(AccountMaster).where(AccountMaster.reference_number == ref)
+        )).scalar_one_or_none()
+        if account is not None:
+            existing_session = await svc_secure.get_active_session_for_tx(db, tx.id)
+            if existing_session is not None:
+                _secure_result = await svc_secure.reissue_link(
+                    db, tx, account, admin=actor, reason="account reassignment",
+                    ttl_minutes=settings.SECURE_LINK_TTL_MINUTES,
+                    max_openings=settings.SECURE_LINK_MAX_OPENINGS)
+            else:
+                _secure_result = await svc_secure.generate_link_for_deposit(
+                    db, tx, account, admin=actor,
+                    ttl_minutes=settings.SECURE_LINK_TTL_MINUTES,
+                    max_openings=settings.SECURE_LINK_MAX_OPENINGS)
+            tx.admin_bank_details = None
+            tx.admin_bank_image = None
+            await db.flush()
     # Tell the user (deposit creator) plainly that they can now pay; the owning admin gets a
     # send confirmation. (Previously a single "account details sent to <merchant>" line went to both.)
-    await _notify_merchant(db, tx, f"{tx.ref}: account details received — you can now make the payment and submit your slip", "🏦")
+    if _secure_result is not None:
+        link_url = f"{(settings.SECURE_LINK_BASE_URL or '').rstrip('/')}/pay/{_secure_result.raw_token}"
+        await _notify_merchant(db, tx, f"{tx.ref}: secure payment link ready — share this link with the player to complete the payment", "🔗")
+    else:
+        await _notify_merchant(db, tx, f"{tx.ref}: account details received — you can now make the payment and submit your slip", "🏦")
     await _notify_admin(db, tx, f"{tx.ref}: account details sent to {tx.merchant_name}", "🏦")
     # Telegram (demo, next-step only): account details sent → notify ONLY the requesting user.
     await tgn.notify(db, tx, "USER", "account_submitted")
     await log_event(db, "ACCOUNT_SUBMITTED", f"{tx.ref}: account details sent to {tx.merchant_name}", actor=actor)
     await record_audit(db, "ACCOUNT_SUBMITTED", actor=actor, entity_type=tx.type.value, entity_id=tx.ref, new="ACCOUNT_SUBMITTED")
     await _refresh_with_images(db, tx)
-    return _with_admin_account_record(tx, _t(tx))      # Admin-only route: their own record
+    if _secure_result is not None:
+        link_url_val = f"{(settings.SECURE_LINK_BASE_URL or '').rstrip('/')}/pay/{_secure_result.raw_token}"
+        tx._secure_link_info = {
+            "id": _secure_result.session.id,
+            "status": _secure_result.session.status,
+            "url": link_url_val,
+        }
+    return _with_admin_account_record(tx, _t(tx))
 
 
 async def _parsed_request_type(db: AsyncSession, tx: Transaction) -> Optional[str]:
-    """The customer request the note carries (EXACT / SAME / BANK), read the engine's own way, for
-    the override journal. Best-effort: nothing here raises, and an empty note is simply None."""
     if not (tx.notes or "").strip():
         return None
     accounts = (await db.execute(select(AccountMaster))).scalars().all()
@@ -4175,10 +4200,6 @@ async def _parsed_request_type(db: AsyncSession, tx: Transaction) -> Optional[st
 async def _record_deposit_override(
     db: AsyncSession, tx: Transaction, cap: _DepositCapacity, actor: User, reason: str,
 ) -> None:
-    """Write the one immutable ``deposit_account_override`` row for a successful Override & Send,
-    plus the matching entries in the shared system log and audit trail. Captures the account's
-    CONFIGURED limits and its usage as they stood at the override — the configured figures are
-    copies, and the account's own limit columns are never touched. Admin-only end to end."""
     now = _ist_now()
     automation_enabled = await automation_mode.is_enabled(db)
     exceeded = ", ".join(cap.exceeded_limits)
@@ -4216,25 +4237,8 @@ async def override_account(
     db: AsyncSession = Depends(get_db),
     actor: User = Depends(get_current_admin),
 ):
-    """ADMIN-ONLY: send an explicitly-requested account that is over its configured credit limit.
-
-    The one deliberate exception to the rule that a manual send obeys the same credit limits the
-    engine does. It exists because a customer can insist on an account (same/last, a specific bank,
-    a specific number or name) that cannot take the money under its Highest Credit or Bank Daily
-    Credit Limit; the request then waits in ACCOUNT_REQUESTED, and the Admin may choose to honour it.
-
-    What this DOES bypass: the two credit-CAPACITY rules, for THIS transaction only. What it does
-    NOT: the configured limits themselves (unchanged — this is a one-off, not a re-configuration),
-    the actual daily usage (the deposit still counts, so the account may now be over for the rest of
-    the day and automation will keep rejecting it), or any fundamental safety rule. A deleted,
-    inactive, wrong-type or unsupported-mode account is refused here exactly as on the normal send.
-    The reason is mandatory and validated server-side, and every successful override is journalled.
-
-    Card and CDM deposits do not take this route: a Card is a payment link, and a CDM has its own
-    separate cash limit and workflow — neither turns on Highest Credit / Bank Daily Credit Limit."""
     reason = (data.reason or "").strip()
     if not reason:
-        # Server-side, so an empty or whitespace-only reason is refused even if the UI let it past.
         raise HTTPException(status_code=400, detail="An override reason is required.")
     ref = (data.adminRef or "").strip()
     if not ref:
@@ -4249,22 +4253,11 @@ async def override_account(
             detail=("Override & Send applies to account-backed deposits. A Card deposit uses a "
                     "payment link, and a CDM deposit has its own cash limit."))
 
-    # Lock the TRANSACTION row before the status gate (§ concurrency). Two confirms racing on the
-    # same request now serialise here: the first places it and commits, the second wakes on
-    # ACCOUNT_SUBMITTED and takes the idempotent path below rather than assigning a second time.
-    # ``populate_existing`` is essential — without it the ORM would hand back the identity-mapped
-    # row this session already loaded, with its STALE status, so the second confirm would read
-    # ACCOUNT_REQUESTED and assign again. Forcing the locked read to overwrite the instance is what
-    # makes the status gate reflect what the first confirm just committed. SQLite ignores FOR UPDATE,
-    # which is fine — the SQLite suites test the arithmetic, not the race.
     tx = (await db.execute(
         select(Transaction).where(Transaction.id == tx.id)
         .with_for_update().execution_options(populate_existing=True)
     )).scalar_one()
 
-    # Idempotency: a repeated confirm (double-click, retried request) for a request that is already
-    # placed on this very account returns the existing state and writes NO second override row. Any
-    # other non-ACCOUNT_REQUESTED status means the request has moved on and must not be re-sent.
     if tx.status == TxStatus.ACCOUNT_SUBMITTED and (tx.admin_ref or "") == ref:
         await _refresh_with_images(db, tx)
         return _with_admin_account_record(tx, _t(tx))
@@ -5165,6 +5158,18 @@ async def mark_done(
     if is_withdrawal:
         await _settle_withdrawal_payout(db, tx, data, actor, request)
 
+    # ── Secure-link proof guard ─────────────────────────────────────────────────
+    # A deposit backed by a secure payment link cannot be marked DEPOSITED until the
+    # player has submitted proof through the link. This prevents an Admin from
+    # completing the deposit before the player has paid.
+    if is_deposit:
+        _sl = await svc_secure.get_session_for_tx(db, tx.id)
+        if _sl is not None and _sl.status not in (svc_secure.PROOF_SUBMITTED, svc_secure.COMPLETED):
+            raise HTTPException(
+                status_code=400,
+                detail="Cannot mark deposited — the player has not yet submitted payment proof through the secure link.",
+            )
+
     tx.status = TxStatus.DEPOSITED if is_deposit else TxStatus.COMPLETED
     tx.processed_by = actor.name
     tx.approved_by = tx.approved_by or actor.name
@@ -5172,6 +5177,11 @@ async def mark_done(
     _append_remark(tx, role="ADMIN", user=actor.name, username=actor.username, action="APPROVED",
                    remark="Deposited" if is_deposit else "Completed")
     await db.flush()
+    # ── Secure link: complete the session when a deposit with proof is approved ──
+    if is_deposit:
+        sl_session = await svc_secure.get_session_for_tx(db, tx.id)
+        if sl_session is not None and sl_session.status == svc_secure.PROOF_SUBMITTED:
+            await svc_secure.verify(db, sl_session, decision="approve", remark="Deposit marked done", actor=actor)
     # Deposit credited to an account → update Highest Credit; withdrawal/settlement debited from an
     # account → update Highest Debit (notifies + audits on a new record). Additive; never affects
     # the transaction itself.
@@ -5217,6 +5227,68 @@ async def recheck_payment(
     await log_event(db, "RECHECK", f"{tx.ref}: re-upload requested by {actor.name} — {reason}", actor=actor)
     await record_audit(db, "RECHECK", actor=actor, entity_type=tx.type.value, entity_id=tx.ref, reason=reason)
     await _refresh_with_images(db, tx)
+    return _t(tx)
+
+
+# ── Secure link management on the deposit (normal workflow, NOT SBD) ──────────────────────
+@router.post("/{tx_id}/secure-link/revoke", dependencies=[
+    Depends(rate_limit_user(settings.RL_APPROVAL_PER_MIN, 60, "tx-secure-revoke")),
+])
+async def revoke_secure_link(
+    tx_id: str,
+    data: ReasonRequest | None = None,
+    db: AsyncSession = Depends(get_db),
+    actor: User = Depends(get_current_admin),
+):
+    """Revoke the active secure link for a deposit. The deposit itself is unchanged."""
+    tx = await _get_tx(tx_id, db)
+    if not tx.type.value.startswith("DEPOSIT"):
+        raise HTTPException(status_code=400, detail="Secure links apply to deposits only.")
+    session = await svc_secure.get_active_session_for_tx(db, tx.id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="No active secure link for this deposit.")
+    reason = (data.reason if data else None) or "revoked by admin"
+    await svc_secure.revoke(db, session, by=actor.name, reason=reason)
+    await log_event(db, "SECURE_LINK_REVOKED", f"{tx.ref}: secure link revoked by {actor.name}", actor=actor)
+    await record_audit(db, "SECURE_LINK_REVOKED", actor=actor, entity_type=tx.type.value,
+                       entity_id=tx.ref, reason=reason)
+    db.add(Notification(user_id=tx.merchant_id,
+                        message=f"{tx.ref}: secure payment link revoked", icon="🔗"))
+    await _refresh_with_images(db, tx)
+    await _annotate_secure_links(db, [tx])
+    return _t(tx)
+
+
+@router.post("/{tx_id}/secure-link/reject", dependencies=[
+    Depends(rate_limit_user(settings.RL_APPROVAL_PER_MIN, 60, "tx-secure-reject")),
+])
+async def reject_secure_deposit(
+    tx_id: str,
+    data: ReasonRequest | None = None,
+    db: AsyncSession = Depends(get_db),
+    actor: User = Depends(get_current_admin),
+):
+    """Reject a deposit whose secure link proof has been submitted. The deposit moves to REJECTED."""
+    tx = await _get_tx(tx_id, db)
+    if not tx.type.value.startswith("DEPOSIT"):
+        raise HTTPException(status_code=400, detail="Secure links apply to deposits only.")
+    session = await svc_secure.get_session_for_tx(db, tx.id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="No secure link session for this deposit.")
+    reason = (data.reason if data else None) or ""
+    if not reason.strip():
+        raise HTTPException(status_code=400, detail="A reason is required to reject.")
+    try:
+        await svc_secure.verify(db, session, decision="reject", remark=reason, actor=actor)
+    except svc_secure.SecureLinkError as err:
+        raise HTTPException(status_code=err.status_code, detail=err.message)
+    await log_event(db, "SECURE_DEPOSIT_REJECTED", f"{tx.ref}: secure deposit rejected by {actor.name}", actor=actor)
+    await record_audit(db, "SECURE_DEPOSIT_REJECTED", actor=actor, entity_type=tx.type.value,
+                       entity_id=tx.ref, reason=reason)
+    db.add(Notification(user_id=tx.merchant_id,
+                        message=f"{tx.ref}: secure deposit rejected — {reason}", icon="✕"))
+    await _refresh_with_images(db, tx)
+    await _annotate_secure_links(db, [tx])
     return _t(tx)
 
 

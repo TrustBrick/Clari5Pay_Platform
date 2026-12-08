@@ -220,15 +220,18 @@ def test_withdrawal_payout_fields_not_redacted():
     assert d["adminUtr"] == "AUTR-456"      # payout UTR — the merchant's proof of payment, kept
 
 
-# ═══ 6. SECURE_LINK deposit is redacted regardless of the flag ════════════════════════════════════
-def test_secure_link_row_redacted_even_with_flag_off():
-    sl = _deposit_row(deposit_type="SECURE_LINK")
-    d = txr._t(sl, full=True, redact_bank=False)   # flag OFF, yet SECURE_LINK still hard-redacts
-    for k in ("adminRef", "adminBankDetails", "adminUpiId", "allocationSnapshot",
-              "accountNumber", "ifsc", "bank", "accountHolder", "utr", "adminUtr",
-              "merchantProof", "merchantProofs", "merchantRef"):
-        assert d[k] is None, f"SECURE_LINK leaked {k}"
+# ═══ 6. Secure-link annotation redaction ═════════════════════════════════════════════════════════
+def test_secure_link_annotation_redacts_sensitive_fields():
+    dep = _deposit_row(deposit_type="UPI")
+    dep._secure_link_info = {"id": 1, "status": "ACTIVE", "url": "https://x/pay/tok", "redact": True}
+    d = txr._t(dep, full=True, redact_bank=False)
+    for k in ("adminBankDetails", "adminBankImage", "adminUpiId",
+              "adminRef", "allocationSnapshot", "adminUtr",
+              "adminProof", "adminProofs", "utr"):
+        assert d[k] is None, f"secure-link annotation leaked {k}"
     assert d["hasAdminBankImage"] is False
+    assert d["secureLinkId"] == 1
+    assert d["secureLinkStatus"] == "ACTIVE"
 
 
 # ═══ 7. Detail endpoint — merchant redacted, admin full, oversight redacted ═══════════════════════

@@ -18,6 +18,7 @@ digest byte-by-byte.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import logging
@@ -28,7 +29,7 @@ from cryptography.fernet import Fernet, InvalidToken
 
 from app.core.config import settings
 
-logger = logging.getLogger(__name__)
+log = logging.getLogger(__name__)
 
 # 32 bytes → 256 bits of entropy, URL-safe base64 (~43 chars). Comfortably above the spec's
 # "at least 256 bits" for the link token.
@@ -67,71 +68,53 @@ def constant_time_eq(a: str | None, b: str | None) -> bool:
     return hmac.compare_digest(str(a), str(b))
 
 
-# ── Recoverable-token encryption (authenticated, at-rest) ────────────────────────────────────────
-# The SHA-256 ``token_hash`` is and stays the authoritative lookup key. Separately, the session
-# keeps a RECOVERABLE copy of the raw token so an authorized merchant/Admin can re-copy the payment
-# URL. That copy must not sit in the database in the clear. It is sealed here with Fernet
-# (authenticated encryption: AES-128-CBC + HMAC-SHA256) under a key supplied via the environment
-# (``SECURE_LINK_ENC_KEY``) and never stored in PostgreSQL. Raw tokens and ciphertext are never
-# logged. A legacy plaintext row (written before this change, or in a keyless dev/test environment)
-# carries no prefix and is read back verbatim — no destructive migration is required.
+# ── Fernet encryption-at-rest for link tokens ──────────────────────────────────────────────────
 _ENC_PREFIX = "enc:v1:"
+_fernet_inst: Fernet | None = None
 
 
-def _fernet() -> Optional[Fernet]:
-    """Build the Fernet cipher from the configured key, or None when no (or a malformed) key is set.
-    Read at call time so a rotated key / test monkeypatch takes effect without a restart."""
-    key = (settings.SECURE_LINK_ENC_KEY or "").strip()
-    if not key:
+def _get_fernet() -> Fernet | None:
+    global _fernet_inst
+    if _fernet_inst is not None:
+        return _fernet_inst
+    raw = (settings.SECURE_LINK_ENC_KEY or "").strip()
+    if not raw:
         return None
     try:
-        return Fernet(key.encode("utf-8"))
-    except (ValueError, TypeError):
-        # A malformed key is a configuration error, not a per-request failure: log WITHOUT the key
-        # and let callers treat encryption as unavailable.
-        logger.error("SECURE_LINK_ENC_KEY is set but is not a valid Fernet key; "
-                     "recoverable link tokens cannot be sealed/opened.")
+        key = raw if len(raw) == 44 else base64.urlsafe_b64encode(raw.encode()[:32]).decode()
+        _fernet_inst = Fernet(key)
+        return _fernet_inst
+    except Exception:
+        log.warning("SECURE_LINK_ENC_KEY configured but invalid — tokens stored in plaintext")
         return None
 
 
 def encryption_available() -> bool:
-    """True when a usable encryption key is configured (recoverable tokens are sealed at rest)."""
-    return _fernet() is not None
+    return _get_fernet() is not None
 
 
 def encrypt_token(raw: str) -> str:
-    """Return the value to STORE for a raw link token.
-
-    With a key configured the token is sealed with authenticated encryption and ``_ENC_PREFIX``-
-    tagged. With no key it is returned unchanged (legacy/dev behaviour) — a real deployment that
-    enables the feature MUST set the key (enforced at startup for protected environments), so no new
-    plaintext token is written there. The raw token is never logged."""
-    f = _fernet()
-    if f is None or not raw:
+    """Seal a raw link token with Fernet. Falls back to plaintext when no key is configured."""
+    if not raw:
         return raw
-    return _ENC_PREFIX + f.encrypt(raw.encode("utf-8")).decode("ascii")
+    f = _get_fernet()
+    if f is None:
+        return raw
+    return _ENC_PREFIX + f.encrypt(raw.encode()).decode()
 
 
-def decrypt_token(stored: Optional[str]) -> Optional[str]:
-    """Recover the raw link token from its stored form, for an AUTHORIZED merchant/Admin path only.
-
-    Returns None for an empty value. An un-prefixed value is a legacy plaintext row and is returned
-    verbatim (back-compat). A prefixed value is Fernet-decrypted; on a missing/incorrect key or
-    invalid/forged ciphertext this returns None — it never raises to the caller and never
-    regenerates a token (a dead recoverable copy surfaces as "no link", prompting an Admin reissue).
-    Ciphertext and raw tokens are never logged."""
+def decrypt_token(stored: str) -> str | None:
+    """Recover the raw token from an encrypted (or legacy plaintext) value."""
     if not stored:
         return None
     if not stored.startswith(_ENC_PREFIX):
-        return stored  # legacy plaintext row — no destructive migration
-    f = _fernet()
+        return stored
+    f = _get_fernet()
     if f is None:
-        logger.warning("A sealed secure-link token was read but SECURE_LINK_ENC_KEY is unavailable; "
-                       "the link cannot be recovered until the correct key is restored.")
+        log.error("Encrypted token found but SECURE_LINK_ENC_KEY is not configured")
         return None
     try:
-        return f.decrypt(stored[len(_ENC_PREFIX):].encode("ascii")).decode("utf-8")
-    except (InvalidToken, ValueError, TypeError):
-        logger.warning("A sealed secure-link token failed authenticated decryption "
-                       "(wrong key or tampered ciphertext); recovery refused.")
+        return f.decrypt(stored[len(_ENC_PREFIX):].encode()).decode()
+    except InvalidToken:
+        log.error("Failed to decrypt link token — key mismatch or corrupted ciphertext")
         return None

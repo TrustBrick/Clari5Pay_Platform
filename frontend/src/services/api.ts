@@ -1248,21 +1248,9 @@ export interface SecureActivity {
   id: number; eventType: string; label: string; openingNumber: number | null; success: boolean;
   ip: string | null; device: Record<string, string>; detail: string | null; at: string | null;
 }
-export interface SecureEligibleAccount {
-  accountRef: string; bankName: string; accountName: string; accountNumberMasked: string;
-  ifsc: string; status: string; remainingCredit: number; eligible: boolean; reason: string;
-}
-
-// Merchant + Admin calls go through the authenticated `api` instance.
+// Admin read-only monitoring calls for Secure Bank Distribution.
+// All mutations (revoke, reject) are on the normal deposit transaction endpoints.
 export const securePaymentsAPI = {
-  create: async (playerReference: string, amount: number): Promise<SecureLinkMerchantRow> => {
-    const res = await api.post<SecureLinkMerchantRow>('/api/secure-payments/create', { playerReference, amount });
-    return res.data;
-  },
-  mine: async (): Promise<SecureLinkMerchantRow[]> => {
-    const res = await api.get<SecureLinkMerchantRow[]>('/api/secure-payments/mine');
-    return res.data;
-  },
   adminList: async (): Promise<SecureLinkAdminRow[]> => {
     const res = await api.get<SecureLinkAdminRow[]>('/api/admin/secure-payments');
     return res.data;
@@ -1273,26 +1261,6 @@ export const securePaymentsAPI = {
   },
   adminActivity: async (id: number): Promise<SecureActivity[]> => {
     const res = await api.get<SecureActivity[]>(`/api/admin/secure-payments/${id}/activity`);
-    return res.data;
-  },
-  eligibleAccounts: async (id: number): Promise<SecureEligibleAccount[]> => {
-    const res = await api.get<SecureEligibleAccount[]>(`/api/admin/secure-payments/${id}/eligible-accounts`);
-    return res.data;
-  },
-  selectAccount: async (id: number, accountRef: string): Promise<SecureLinkAdminRow> => {
-    const res = await api.post<SecureLinkAdminRow>(`/api/admin/secure-payments/${id}/select-account`, { accountRef });
-    return res.data;
-  },
-  replace: async (id: number, accountRef: string, reason: string): Promise<SecureLinkAdminRow> => {
-    const res = await api.post<SecureLinkAdminRow>(`/api/admin/secure-payments/${id}/replace`, { accountRef, reason });
-    return res.data;
-  },
-  revoke: async (id: number, reason: string): Promise<SecureLinkAdminRow> => {
-    const res = await api.post<SecureLinkAdminRow>(`/api/admin/secure-payments/${id}/revoke`, { reason });
-    return res.data;
-  },
-  verify: async (id: number, decision: 'approve' | 'reject', remark: string): Promise<SecureLinkAdminRow> => {
-    const res = await api.post<SecureLinkAdminRow>(`/api/admin/secure-payments/${id}/verify`, { decision, remark });
     return res.data;
   },
 };
