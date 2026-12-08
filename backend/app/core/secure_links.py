@@ -18,9 +18,15 @@ digest byte-by-byte.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
+import logging
 import secrets
+
+from cryptography.fernet import Fernet, InvalidToken
+
+log = logging.getLogger(__name__)
 
 # 32 bytes → 256 bits of entropy, URL-safe base64 (~43 chars). Comfortably above the spec's
 # "at least 256 bits" for the link token.
@@ -57,3 +63,54 @@ def constant_time_eq(a: str | None, b: str | None) -> bool:
     if not a or not b:
         return False
     return hmac.compare_digest(str(a), str(b))
+
+
+# ── Fernet encryption-at-rest for link tokens ──────────────────────────────────────────────────
+_ENC_PREFIX = "enc:v1:"
+_fernet: Fernet | None = None
+
+
+def _get_fernet() -> Fernet | None:
+    global _fernet
+    if _fernet is not None:
+        return _fernet
+    from app.core.config import settings
+    raw = (settings.SECURE_LINK_ENC_KEY or "").strip()
+    if not raw:
+        return None
+    try:
+        key = raw if len(raw) == 44 else base64.urlsafe_b64encode(raw.encode()[:32]).decode()
+        _fernet = Fernet(key)
+        return _fernet
+    except Exception:
+        log.warning("SECURE_LINK_ENC_KEY configured but invalid — tokens stored in plaintext")
+        return None
+
+
+def encryption_available() -> bool:
+    return _get_fernet() is not None
+
+
+def encrypt_token(raw: str) -> str:
+    """Seal a raw link token with Fernet. Falls back to plaintext when no key is configured."""
+    f = _get_fernet()
+    if f is None:
+        return raw
+    return _ENC_PREFIX + f.encrypt(raw.encode()).decode()
+
+
+def decrypt_token(stored: str) -> str:
+    """Recover the raw token from an encrypted (or legacy plaintext) value."""
+    if not stored:
+        return stored
+    if not stored.startswith(_ENC_PREFIX):
+        return stored
+    f = _get_fernet()
+    if f is None:
+        log.error("Encrypted token found but SECURE_LINK_ENC_KEY is not configured")
+        return ""
+    try:
+        return f.decrypt(stored[len(_ENC_PREFIX):].encode()).decode()
+    except InvalidToken:
+        log.error("Failed to decrypt link token — key mismatch or corrupted ciphertext")
+        return ""

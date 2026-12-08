@@ -1,22 +1,31 @@
-"""Tests for the Secure Payment Link subsystem (Admin-selected receiving account).
+"""Tests for the Secure Payment Link subsystem (corrected workflow).
 
-The merchant raises a deposit request with only a player reference + amount. NO account is chosen
-and NO link exists until an ADMIN manually selects the receiving bank account and generates the
-link. The player then opens the link and is shown exactly the Admin-selected account's details.
+The corrected workflow integrates secure links into the EXISTING deposit flow:
+
+  * The merchant raises a normal deposit (UPI, BANK, IMPS, NEFT, RTGS) via the standard form.
+  * No new ``SECURE_LINK`` deposit type is created.
+  * When an Admin assigns a receiving bank account via ``account_submit``, a secure link is
+    automatically generated for ELIGIBLE deposit types (the ALLOCATABLE set).
+  * CDM and Card deposits never receive a secure link.
+  * Secure Bank Distribution (SBD) is strictly READ-ONLY — no account selection, approve, reject,
+    revoke, or replace actions.
+  * All mutations happen through the normal Admin deposit transaction workflow:
+    - ``account_submit`` generates/reissues the link
+    - ``/{tx_id}/secure-link/revoke`` revokes the active link
+    - ``/{tx_id}/secure-link/reject`` rejects the deposit with a reason
+    - ``mark_done`` approves the deposit and completes the session
 
 Properties pinned down here:
 
-  * Merchant create produces a PENDING_ACCOUNT session with no token, no account and no link; the
-    merchant can never select or see the account.
-  * Admin can select only an ACTIVE, sufficiently-funded account; selection under a row lock means
-    two Admins cannot assign conflicting accounts (the second is rejected).
-  * The account cannot change after the link is generated — a replacement is a fresh, independent
-    session that preserves the original's audit history.
-  * The player is shown the Admin-selected account; the merchant never sees bank details/proofs.
+  * ``is_eligible_for_secure_link`` accepts only ALLOCATABLE types (UPI, BANK, IMPS, NEFT, RTGS).
+  * ``generate_link_for_deposit`` creates an ACTIVE session with encrypted token from day one.
+  * ``reissue_link`` revokes the existing session and generates a fresh one.
   * Three-opening cap, device binding, expiry, revoke, CSRF, private-S3 proof and verify all hold.
+  * The ``_t()`` serializer annotated with ``_annotate_secure_links`` carries link status and URL.
+  * With ``MERCHANT_BANK_REDACTION`` enabled, ``_t()`` strips bank details.
   * The existing (non-secure) deposit workflow is unaffected.
 
-NO PRODUCTION REFERENCE IDS ARE CONSUMED — `_next_ref` is patched to a counter.
+NO PRODUCTION REFERENCE IDS ARE CONSUMED — ``_next_ref`` is patched to a counter.
 
 Run from the backend directory:
 
@@ -24,15 +33,20 @@ Run from the backend directory:
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
+import os
 from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
+
+
 
 from app.api.routes import transactions as txr
 from app.api.routes import secure_payments as spr
@@ -41,24 +55,48 @@ from app.models.models import (
     AccountMaster, AccountType, Notification, SecurePaymentAccess, SecurePaymentSession,
     Transaction, TxStatus, TxType, User, UserRole,
 )
-from app.schemas.schemas import (
-    SecureAccountSelect, SecureLinkCreate, SecureProofSubmit, SecureReplace, SecureRevoke, SecureVerify,
-)
+from app.schemas.schemas import SecureProofSubmit
 from app.services import secure_payments as svc
 
 PNG = "data:image/png;base64," + base64.b64encode(b"screenshot").decode()
+_deposit_counter = {"n": 0}
 
 
 # ── Fixtures ───────────────────────────────────────────────────────────────────────────────────
+_TEST_DB_URL = os.environ.get("TEST_DATABASE_URL", "")
+_pg_engine = None
+_pg_Session = None
+
+async def _ensure_pg():
+    global _pg_engine, _pg_Session
+    if _pg_engine is None:
+        _pg_engine = create_async_engine(_TEST_DB_URL, poolclass=NullPool)
+        async with _pg_engine.begin() as conn:
+            await conn.run_sync(Base.metadata.drop_all)
+            await conn.run_sync(Base.metadata.create_all)
+        _pg_Session = async_sessionmaker(_pg_engine, class_=AsyncSession, expire_on_commit=False)
+
 @pytest_asyncio.fixture
 async def db():
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    Session = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-    async with Session() as session:
+    if _TEST_DB_URL:
+        await _ensure_pg()
+        session = _pg_Session()
         yield session
-    await engine.dispose()
+        # asyncpg's protocol state may be inconsistent after multiple ORM
+        # flushes through SQLAlchemy's greenlet bridge, preventing explicit
+        # ROLLBACK.  Invalidate the underlying connection (closes the TCP
+        # socket) so the PG server rolls back the transaction on disconnect.
+        conn = await session.connection()
+        await conn.invalidate()
+        await session.close()
+    else:
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        Session = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+        async with Session() as session:
+            yield session
+        await engine.dispose()
 
 
 @pytest.fixture(autouse=True)
@@ -71,6 +109,17 @@ def safe_refs(monkeypatch):
 
     monkeypatch.setattr(txr, "_next_ref", fake_next_ref)
     return counter
+
+
+@pytest.fixture(autouse=True)
+def enable_secure_links(monkeypatch):
+    from app.core.config import settings
+    monkeypatch.setattr(settings, "SECURE_LINKS_ENABLED", True)
+    monkeypatch.setattr(settings, "SECURE_LINK_BASE_URL", "https://pay.test.local")
+    monkeypatch.setattr(settings, "SECURE_LINK_TTL_MINUTES", 15)
+    monkeypatch.setattr(settings, "SECURE_LINK_MAX_OPENINGS", 3)
+    monkeypatch.setattr(settings, "SECURE_LINK_REFRESH_GRACE_SECONDS", 45)
+    monkeypatch.setattr(settings, "MERCHANT_BANK_REDACTION", False)
 
 
 # ── Builders ───────────────────────────────────────────────────────────────────────────────────
@@ -95,17 +144,37 @@ async def _account(db, ref="ACC1", credit=500000.0, status="ACTIVE"):
     db.add(acc); await db.flush(); return acc
 
 
-async def _create(db, merchant, amount=5000.0, player="Player123"):
-    """Merchant-side create: a PENDING_ACCOUNT session, NO account, NO link."""
-    return await svc.create_session(db, merchant=merchant, player_reference=player,
-                                    amount=amount, max_openings=3)
+async def _deposit(db, merchant, amount=5000.0, deposit_type="UPI", member="Player123"):
+    """Create a standard DEPOSIT_REQUEST transaction (simulates create_deposit)."""
+    _deposit_counter["n"] += 1
+    now = datetime.utcnow()
+    tx = Transaction(
+        ref=f"DEP{_deposit_counter['n']:06d}",
+        type=TxType.DEPOSIT_REQUEST,
+        amount=amount,
+        merchant_id=merchant.id,
+        merchant_name=merchant.name,
+        member_name=member,
+        member_id=f"MBR-{member}",
+        deposit_type=deposit_type,
+        status=TxStatus.ACCOUNT_REQUESTED,
+        tx_date=date.today(),
+        tx_time=now.strftime("%H:%M:%S"),
+        created_at=now,
+    )
+    db.add(tx); await db.flush(); return tx
 
 
-async def _generate(db, merchant, admin, amount=5000.0, player="Player123", account_ref="ACC1"):
-    """Full happy path: merchant creates, Admin selects the account → link generated."""
-    res = await _create(db, merchant, amount=amount, player=player)
-    raw = await svc.select_account(db, res.session, account_ref=account_ref, admin=admin, ttl_minutes=15)
-    return SimpleNamespace(session=res.session, transaction=res.transaction, raw_token=raw)
+async def _generate(db, merchant, admin, amount=5000.0, deposit_type="UPI",
+                    player="Player123", account_ref="ACC1"):
+    """Full happy path: create deposit, generate secure link."""
+    tx = await _deposit(db, merchant, amount=amount, deposit_type=deposit_type, member=player)
+    acc = (await db.execute(
+        select(AccountMaster).where(AccountMaster.reference_number == account_ref)
+    )).scalar_one()
+    result = await svc.generate_link_for_deposit(
+        db, tx, acc, admin=admin, ttl_minutes=15, max_openings=3)
+    return SimpleNamespace(session=result.session, transaction=tx, raw_token=result.raw_token)
 
 
 async def _activate(db, token, cookie=None, now=None):
@@ -113,42 +182,47 @@ async def _activate(db, token, cookie=None, now=None):
                               user_agent="Mozilla/5.0 Chrome", now=now, grace_seconds=45)
 
 
-# ═══ 1. Merchant create — no account, no link, no selection ═══════════════════════════════════════
+# ═══ 1. Eligibility — only ALLOCATABLE deposit types ═══════════════════════════════════════════
 @pytest.mark.asyncio
-async def test_merchant_create_has_no_account_or_link(db):
+async def test_eligible_types_match_allocatable(db):
     merchant = await _merchant(db)
-    await _account(db)
-    res = await _create(db, merchant)
-    assert res.session.status == svc.PENDING_ACCOUNT
-    assert res.session.account_ref is None and res.session.account_snapshot is None
-    assert res.session.token_hash is None and res.session.link_token is None
-    view = svc.serialize_merchant(res.session, res.transaction)
-    assert view["link"] is None and view["status"] == "PENDING_ACCOUNT"
+    for dep_type in ("UPI", "BANK", "IMPS", "NEFT", "RTGS"):
+        tx = await _deposit(db, merchant, deposit_type=dep_type)
+        assert svc.is_eligible_for_secure_link(tx), f"{dep_type} should be eligible"
 
 
 @pytest.mark.asyncio
-async def test_create_route_returns_no_link(db):
+async def test_ineligible_types_rejected(db):
     merchant = await _merchant(db)
-    out = await spr.create_link(SecureLinkCreate(playerReference="P1", amount=2500.0), db, merchant)
-    assert out["link"] is None and out["status"] == "PENDING_ACCOUNT"
-    assert "accountNumber" not in out and "bankDetails" not in out
+    for dep_type in ("CDM", "CARD", "CREDIT_CARD", "DEBIT_CARD", "CASH", "CRYPTO"):
+        tx = await _deposit(db, merchant, deposit_type=dep_type)
+        assert not svc.is_eligible_for_secure_link(tx), f"{dep_type} should NOT be eligible"
 
 
 @pytest.mark.asyncio
-async def test_pending_request_is_not_player_accessible(db):
-    """Link generation 'fails' without selection: there is no token, so the player cannot reach it."""
+async def test_eligibility_requires_feature_flag(db, monkeypatch):
+    from app.core.config import settings
+    monkeypatch.setattr(settings, "SECURE_LINKS_ENABLED", False)
     merchant = await _merchant(db)
-    await _account(db)
-    await _create(db, merchant)
-    # A pending session has no token → validate/activate by any token find nothing.
-    with pytest.raises(svc.SecureLinkError) as e:
-        await svc.validate(db, "anything")
-    assert e.value.status_code == 404
+    tx = await _deposit(db, merchant, deposit_type="UPI")
+    assert not svc.is_eligible_for_secure_link(tx)
 
 
-# ═══ 2. Admin account selection ═══════════════════════════════════════════════════════════════════
 @pytest.mark.asyncio
-async def test_admin_selects_eligible_account_generates_link(db):
+async def test_withdrawal_never_eligible(db):
+    merchant = await _merchant(db)
+    tx = Transaction(
+        ref="WD000001", type=TxType.WITHDRAWAL_REQUEST, amount=1000.0,
+        merchant_id=merchant.id, merchant_name=merchant.name, deposit_type="BANK",
+        status=TxStatus.ACCOUNT_REQUESTED, tx_date=date.today(), tx_time="10:00:00",
+        created_at=datetime.utcnow())
+    db.add(tx); await db.flush()
+    assert not svc.is_eligible_for_secure_link(tx)
+
+
+# ═══ 2. Link generation (via generate_link_for_deposit) ═══════════════════════════════════════
+@pytest.mark.asyncio
+async def test_generate_link_produces_active_session(db):
     merchant = await _merchant(db); admin = await _admin(db)
     await _account(db, "ACC1")
     gen = await _generate(db, merchant, admin)
@@ -156,116 +230,107 @@ async def test_admin_selects_eligible_account_generates_link(db):
     assert gen.session.account_ref == "ACC1"
     assert gen.session.link_token and gen.session.token_hash
     assert gen.session.expires_at is not None
-    # The transaction now carries the admin-selected receiving account (admin-visible).
-    tx = (await db.execute(select(Transaction).where(Transaction.id == gen.session.transaction_id))).scalar_one()
-    assert tx.admin_ref == "ACC1"
+    assert gen.raw_token  # raw token returned for URL construction
 
 
 @pytest.mark.asyncio
-async def test_inactive_account_cannot_be_selected(db):
+async def test_generate_preserves_deposit_type(db):
     merchant = await _merchant(db); admin = await _admin(db)
-    await _account(db, "ACC1", status="INACTIVE")
-    res = await _create(db, merchant)
-    with pytest.raises(svc.SecureLinkError) as e:
-        await svc.select_account(db, res.session, account_ref="ACC1", admin=admin, ttl_minutes=15)
-    assert e.value.code == "account_inactive"
-    assert res.session.status == svc.PENDING_ACCOUNT  # untouched
+    await _account(db, "ACC1")
+    gen = await _generate(db, merchant, admin, deposit_type="IMPS")
+    assert gen.transaction.deposit_type == "IMPS"  # NOT "SECURE_LINK"
 
 
 @pytest.mark.asyncio
-async def test_underfunded_account_cannot_be_selected(db):
+async def test_generate_creates_audit_trail(db):
     merchant = await _merchant(db); admin = await _admin(db)
-    await _account(db, "ACC1", credit=1000.0)   # less than the 5000 request
-    res = await _create(db, merchant)
-    with pytest.raises(svc.SecureLinkError) as e:
-        await svc.select_account(db, res.session, account_ref="ACC1", admin=admin, ttl_minutes=15)
-    assert e.value.code == "account_capacity"
+    await _account(db, "ACC1")
+    gen = await _generate(db, merchant, admin)
+    events = (await db.execute(
+        select(SecurePaymentAccess.event_type)
+        .where(SecurePaymentAccess.session_id == gen.session.id)
+        .order_by(SecurePaymentAccess.id.asc())
+    )).scalars().all()
+    assert svc.EV_REQUEST in events
+    assert svc.EV_ACCOUNT in events
+    assert svc.EV_GENERATED in events
 
 
 @pytest.mark.asyncio
-async def test_eligible_accounts_listing(db):
-    await _account(db, "ACC1", credit=500000.0)
-    await _account(db, "ACC2", status="INACTIVE")
-    rows = await svc.list_eligible_accounts(db, 5000.0)
-    by_ref = {r["accountRef"]: r for r in rows}
-    assert by_ref["ACC1"]["eligible"] is True
-    assert by_ref["ACC2"]["eligible"] is False
-    # Account number is masked in the selection list.
-    assert "•" in by_ref["ACC1"]["accountNumberMasked"]
+async def test_generate_notifies_admins(db):
+    merchant = await _merchant(db); admin = await _admin(db)
+    await _account(db, "ACC1")
+    await _generate(db, merchant, admin)
+    notes = (await db.execute(select(Notification).where(Notification.user_id == admin.id))).scalars().all()
+    assert any("secure link generated" in n.message.lower() for n in notes)
 
 
-# ═══ 10. Concurrent / double selection cannot create conflicting assignments ══════════════════════
+# ═══ 3. Reissue (revoke + generate fresh) ════════════════════════════════════════════════════
 @pytest.mark.asyncio
-async def test_double_selection_is_rejected(db):
+async def test_reissue_revokes_old_and_creates_new(db):
     merchant = await _merchant(db); admin = await _admin(db)
     await _account(db, "ACC1"); await _account(db, "ACC2")
-    res = await _create(db, merchant)
-    await svc.select_account(db, res.session, account_ref="ACC1", admin=admin, ttl_minutes=15)
-    # A second selection (e.g. a concurrent Admin) finds the session already ACTIVE and is refused.
-    with pytest.raises(svc.SecureLinkError) as e:
-        await svc.select_account(db, res.session, account_ref="ACC2", admin=admin, ttl_minutes=15)
-    assert e.value.code == "already_selected"
-    assert res.session.account_ref == "ACC1"
+    gen = await _generate(db, merchant, admin, account_ref="ACC1")
+    old_id = gen.session.id
+    await _activate(db, gen.raw_token, None)  # original has an opening event
+
+    acc2 = (await db.execute(
+        select(AccountMaster).where(AccountMaster.reference_number == "ACC2")
+    )).scalar_one()
+    result = await svc.reissue_link(
+        db, gen.transaction, acc2, admin=admin, reason="ACC1 offline", ttl_minutes=15, max_openings=3)
+    new_session = result.session
+    new_token = result.raw_token
+
+    # Original is revoked; new session is active on a different account.
+    await db.refresh(gen.session)
+    assert gen.session.status == svc.REVOKED
+    assert new_session.id != old_id
+    assert new_session.transaction_id == gen.transaction.id
+    assert new_session.account_ref == "ACC2" and new_session.status == svc.ACTIVE
+    assert new_token != gen.raw_token
+
+    # Separate access histories.
+    old_events = (await db.execute(select(SecurePaymentAccess.event_type)
+                  .where(SecurePaymentAccess.session_id == old_id))).scalars().all()
+    new_events = (await db.execute(select(SecurePaymentAccess.event_type)
+                  .where(SecurePaymentAccess.session_id == new_session.id))).scalars().all()
+    assert svc.EV_PAGE in old_events and svc.EV_REPLACED in old_events
+    assert svc.EV_PAGE not in new_events and svc.EV_GENERATED in new_events
+
+    # Old token no longer works.
+    with pytest.raises(svc.SecureLinkError):
+        await _activate(db, gen.raw_token, None)
 
 
-# ═══ 5/6. Player sees the admin-selected account; merchant never sees bank details ════════════════
 @pytest.mark.asyncio
-async def test_player_sees_admin_selected_account_merchant_never_does(db):
+async def test_reissue_does_not_duplicate_deposit(db):
+    merchant = await _merchant(db); admin = await _admin(db)
+    await _account(db, "ACC1"); await _account(db, "ACC2")
+    gen = await _generate(db, merchant, admin, account_ref="ACC1")
+    acc2 = (await db.execute(
+        select(AccountMaster).where(AccountMaster.reference_number == "ACC2")
+    )).scalar_one()
+    await svc.reissue_link(db, gen.transaction, acc2, admin=admin, reason="x", ttl_minutes=15, max_openings=3)
+    # Two sessions, but still exactly ONE deposit transaction.
+    txs = (await db.execute(select(Transaction).where(Transaction.type == TxType.DEPOSIT_REQUEST))).scalars().all()
+    assert len(txs) == 1
+    sessions = (await db.execute(select(SecurePaymentSession))).scalars().all()
+    assert len(sessions) == 2
+
+
+# ═══ 4. Player sees admin-selected account ═══════════════════════════════════════════════════
+@pytest.mark.asyncio
+async def test_player_sees_admin_selected_account(db):
     merchant = await _merchant(db); admin = await _admin(db)
     await _account(db, "ACC1")
     gen = await _generate(db, merchant, admin)
     r1 = await _activate(db, gen.raw_token, None)
     det = await svc.release_details(db, raw_token=gen.raw_token, device_cookie=r1.device_secret)
     assert det["accountNumber"] == "ACACC10099" and det["ifsc"] == "HDFC0001234"
-    # Merchant view never exposes bank details (the link, which contains the token, is expected).
-    view = svc.serialize_merchant(gen.session, gen.transaction)
-    blob = json.dumps({k: v for k, v in view.items() if k != "link"}).lower()
-    for leak in ("acacc10099", "hdfc0001234", "receiving co", "accountnumber", "ifsc"):
-        assert leak not in blob
-    assert view["link"].endswith(gen.raw_token)  # the shareable link IS available to the merchant
 
 
-# ═══ 7. Account cannot change after activation ═══════════════════════════════════════════════════
-@pytest.mark.asyncio
-async def test_account_cannot_change_after_activation(db):
-    merchant = await _merchant(db); admin = await _admin(db)
-    await _account(db, "ACC1"); await _account(db, "ACC2")
-    gen = await _generate(db, merchant, admin)
-    await _activate(db, gen.raw_token, None)
-    with pytest.raises(svc.SecureLinkError) as e:
-        await svc.select_account(db, gen.session, account_ref="ACC2", admin=admin, ttl_minutes=15)
-    assert e.value.code == "already_selected"
-
-
-# ═══ 9. Replacement — new session, separate audit history ═════════════════════════════════════════
-@pytest.mark.asyncio
-async def test_replacement_preserves_original_and_isolates_history(db):
-    merchant = await _merchant(db); admin = await _admin(db)
-    await _account(db, "ACC1"); await _account(db, "ACC2")
-    gen = await _generate(db, merchant, admin, account_ref="ACC1")
-    await _activate(db, gen.raw_token, None)  # original has an opening event
-
-    new_session, new_token = await svc.replace(db, gen.session, account_ref="ACC2", admin=admin,
-                                               reason="ACC1 went offline", ttl_minutes=15)
-    # Original is revoked and preserved; new session is active on a different account.
-    assert gen.session.status == svc.REVOKED
-    assert new_session.id != gen.session.id
-    assert new_session.transaction_id == gen.session.transaction_id
-    assert new_session.account_ref == "ACC2" and new_session.status == svc.ACTIVE
-    assert new_token != gen.raw_token
-    # Separate access histories.
-    old_events = (await db.execute(select(SecurePaymentAccess.event_type)
-                  .where(SecurePaymentAccess.session_id == gen.session.id))).scalars().all()
-    new_events = (await db.execute(select(SecurePaymentAccess.event_type)
-                  .where(SecurePaymentAccess.session_id == new_session.id))).scalars().all()
-    assert svc.EV_PAGE in old_events and svc.EV_REPLACED in old_events
-    assert svc.EV_PAGE not in new_events and svc.EV_GENERATED in new_events
-    # The old token no longer works; the new one does.
-    with pytest.raises(svc.SecureLinkError):
-        await _activate(db, gen.raw_token, None)
-
-
-# ═══ Player security: openings / refresh / device / details / expiry / revoke ════════════════════
+# ═══ 5. Player security: openings / refresh / device / details / expiry / revoke ═══════════════
 @pytest.mark.asyncio
 async def test_validate_does_not_consume_opening(db):
     merchant = await _merchant(db); admin = await _admin(db)
@@ -349,7 +414,7 @@ async def test_revoked_link_refused(db):
     assert e.value.code == "revoked"
 
 
-# ═══ Proof submission + verify ════════════════════════════════════════════════════════════════════
+# ═══ 6. Proof submission + verify ════════════════════════════════════════════════════════════
 async def _submitted(db, merchant, admin):
     gen = await _generate(db, merchant, admin)
     r1 = await _activate(db, gen.raw_token, None)
@@ -368,8 +433,6 @@ async def test_submit_proof_flow_blocks_further_access(db):
     out = await svc.submit_proof(db, raw_token=gen.raw_token, device_cookie=r1.device_secret,
                                  csrf_header=det["csrfToken"], utr="UTR9", proof_values=[PNG])
     assert out["status"] == svc.PROOF_SUBMITTED
-    tx = (await db.execute(select(Transaction).where(Transaction.id == gen.session.transaction_id))).scalar_one()
-    assert tx.status == TxStatus.PENDING_APPROVAL
     with pytest.raises(svc.SecureLinkError):
         await svc.release_details(db, raw_token=gen.raw_token, device_cookie=r1.device_secret)
 
@@ -410,58 +473,163 @@ async def test_proof_stored_privately_on_s3_when_enabled(db, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_admin_approve_marks_deposited(db):
+async def test_verify_approve_completes_session(db):
     merchant = await _merchant(db); admin = await _admin(db)
     await _account(db)
     gen = await _submitted(db, merchant, admin)
-    await spr.admin_verify(gen.session.id, SecureVerify(decision="approve", remark="ok"), db, admin)
+    await svc.verify(db, gen.session, decision="approve", remark="ok", actor=admin)
     tx = (await db.execute(select(Transaction).where(Transaction.id == gen.session.transaction_id))).scalar_one()
     assert tx.status == TxStatus.DEPOSITED and gen.session.status == svc.COMPLETED
 
 
 @pytest.mark.asyncio
-async def test_admin_reject_requires_remark(db):
+async def test_verify_reject_requires_remark(db):
     merchant = await _merchant(db); admin = await _admin(db)
     await _account(db)
     gen = await _submitted(db, merchant, admin)
-    with pytest.raises(Exception):
-        await spr.admin_verify(gen.session.id, SecureVerify(decision="reject", remark=""), db, admin)
-    await spr.admin_verify(gen.session.id, SecureVerify(decision="reject", remark="UTR not found"), db, admin)
+    with pytest.raises(svc.SecureLinkError):
+        await svc.verify(db, gen.session, decision="reject", remark="", actor=admin)
+    await svc.verify(db, gen.session, decision="reject", remark="UTR not found", actor=admin)
     tx = (await db.execute(select(Transaction).where(Transaction.id == gen.session.transaction_id))).scalar_one()
     assert tx.status == TxStatus.REJECTED and tx.reject_reason == "UTR not found"
 
 
-# ═══ Notifications + role gates + regression ══════════════════════════════════════════════════════
 @pytest.mark.asyncio
-async def test_admin_notified_on_create_and_generation(db):
+async def test_verify_rejects_non_proof_submitted_session(db):
+    """verify() must reject sessions not in PROOF_SUBMITTED state."""
     merchant = await _merchant(db); admin = await _admin(db)
     await _account(db)
-    await _create(db, merchant)   # pending → admins told to select an account
-    notes = (await db.execute(select(Notification).where(Notification.user_id == admin.id))).scalars().all()
-    assert any("awaiting account selection" in n.message.lower() for n in notes)
+    gen = await _generate(db, merchant, admin)
+    # Session is ACTIVE — no proof yet
+    with pytest.raises(svc.SecureLinkError, match="ACTIVE"):
+        await svc.verify(db, gen.session, decision="approve", remark="ok", actor=admin)
 
 
 @pytest.mark.asyncio
-async def test_merchant_cannot_select_account(db):
-    """The account-selection endpoints are guarded by the admin-only dependency, so a MERCHANT
-    (or any non-admin) is rejected with 403 before any selection logic runs."""
-    from app.core.deps import get_current_admin
-    merchant = await _merchant(db, uid=7)
-    with pytest.raises(Exception) as e:
-        await get_current_admin(merchant)
-    assert getattr(e.value, "status_code", None) == 403
-    # And a merchant-created session never has an account bound by the create path.
-    res = await _create(db, merchant)
-    assert res.session.account_ref is None
+async def test_revoke_rejects_completed_session(db):
+    """revoke() must refuse on COMPLETED sessions."""
+    merchant = await _merchant(db); admin = await _admin(db)
+    await _account(db)
+    gen = await _submitted(db, merchant, admin)
+    await svc.verify(db, gen.session, decision="approve", remark="ok", actor=admin)
+    assert gen.session.status == svc.COMPLETED
+    with pytest.raises(svc.SecureLinkError, match="completed or rejected"):
+        await svc.revoke(db, gen.session, by=admin.name, reason="too late")
 
 
 @pytest.mark.asyncio
-async def test_supervisor_cannot_create(db):
-    sup = await _merchant(db, uid=9, role="SUPERVISOR")
-    with pytest.raises(Exception):
-        spr._merchant_creator(sup)
+async def test_revoke_rejects_rejected_session(db):
+    """revoke() must refuse on REJECTED sessions."""
+    merchant = await _merchant(db); admin = await _admin(db)
+    await _account(db)
+    gen = await _submitted(db, merchant, admin)
+    await svc.verify(db, gen.session, decision="reject", remark="bad proof", actor=admin)
+    assert gen.session.status == svc.REJECTED
+    with pytest.raises(svc.SecureLinkError, match="completed or rejected"):
+        await svc.revoke(db, gen.session, by=admin.name, reason="too late")
 
 
+# ═══ 7. Transaction serializer: secure link annotation + redaction ═══════════════════════════
+@pytest.mark.asyncio
+async def test_annotate_populates_secure_link_info(db):
+    merchant = await _merchant(db); admin = await _admin(db)
+    await _account(db, "ACC1")
+    gen = await _generate(db, merchant, admin)
+    await txr._annotate_secure_links(db, [gen.transaction])
+    info = getattr(gen.transaction, '_secure_link_info', None)
+    assert info is not None
+    assert info["id"] == gen.session.id
+    assert info["status"] == svc.ACTIVE
+    assert "/pay/" in info["url"]
+
+
+@pytest.mark.asyncio
+async def test_t_includes_secure_link_fields_when_annotated(db):
+    merchant = await _merchant(db); admin = await _admin(db)
+    await _account(db, "ACC1")
+    gen = await _generate(db, merchant, admin)
+    # Reload from DB so all column-properties (like has_admin_bank_image) are populated.
+    tx = (await db.execute(select(Transaction).where(Transaction.id == gen.transaction.id))).scalar_one()
+    await txr._annotate_secure_links(db, [tx])
+    d = txr._t(tx, full=False)
+    assert d["secureLinkId"] == gen.session.id
+    assert d["secureLinkStatus"] == svc.ACTIVE
+    assert d["secureLinkUrl"] is not None
+
+
+@pytest.mark.asyncio
+async def test_t_redacts_unconditionally_for_merchant(db):
+    """Merchant redaction is unconditional when annotation carries redact=True — no config flag."""
+    merchant = await _merchant(db); admin = await _admin(db)
+    await _account(db, "ACC1")
+    gen = await _generate(db, merchant, admin)
+    gen.transaction.admin_bank_details = "HDFC Bank - 1234"
+    gen.transaction.admin_utr = "UTR123"
+    gen.transaction.approved_by = "admin"
+    gen.transaction.processed_by = "admin"
+    gen.transaction.reject_reason = "bad proof"
+    await db.flush()
+    tx = (await db.execute(select(Transaction).where(Transaction.id == gen.transaction.id))).scalar_one()
+    # Merchant view: redact=True strips ALL sensitive fields
+    await txr._annotate_secure_links(db, [tx], redact=True)
+    d = txr._t(tx, full=False)
+    assert d["adminBankDetails"] is None
+    assert d["adminBankImage"] is None
+    assert d["hasAdminBankImage"] is False
+    assert d["adminUtr"] is None
+    assert d["approvedBy"] is None
+    assert d["processedBy"] is None
+    assert d["rejectReason"] is None
+
+
+@pytest.mark.asyncio
+async def test_t_does_not_redact_for_admin(db):
+    """Admin annotation (redact=False, the default) preserves all fields."""
+    merchant = await _merchant(db); admin = await _admin(db)
+    await _account(db, "ACC1")
+    gen = await _generate(db, merchant, admin)
+    gen.transaction.admin_bank_details = "HDFC Bank - 1234"
+    gen.transaction.admin_utr = "UTR123"
+    await db.flush()
+    tx = (await db.execute(select(Transaction).where(Transaction.id == gen.transaction.id))).scalar_one()
+    # Admin view: redact=False keeps everything visible
+    await txr._annotate_secure_links(db, [tx], redact=False)
+    d = txr._t(tx, full=False)
+    assert d["adminBankDetails"] == "HDFC Bank - 1234"
+    assert d["adminUtr"] == "UTR123"
+
+
+@pytest.mark.asyncio
+async def test_t_does_not_redact_without_annotation(db):
+    merchant = await _merchant(db)
+    tx = await _deposit(db, merchant, deposit_type="UPI")
+    tx.admin_bank_details = "HDFC Bank - 1234"
+    await db.flush()
+    # Reload from DB.
+    tx = (await db.execute(select(Transaction).where(Transaction.id == tx.id))).scalar_one()
+    d = txr._t(tx, full=False)
+    assert d.get("secureLinkId") is None  # no annotation → no secure link fields
+    assert d["adminBankDetails"] == "HDFC Bank - 1234"  # bank details preserved
+
+
+# ═══ 8. SBD read-only: removed routes 404 ════════════════════════════════════════════════════
+def test_sbd_routes_are_read_only():
+    """The admin router should NOT contain mutation endpoints — no select-account, replace,
+    revoke, or verify at the route level."""
+    route_paths = [r.path for r in spr.admin_router.routes]
+    assert "/{session_id}/select-account" not in route_paths
+    assert "/{session_id}/replace" not in route_paths
+    assert "/{session_id}/revoke" not in route_paths
+    assert "/{session_id}/verify" not in route_paths
+
+
+def test_no_merchant_create_route():
+    """The player router should NOT contain the merchant create endpoint."""
+    route_paths = [r.path for r in spr.router.routes]
+    assert "/create" not in route_paths
+
+
+# ═══ 9. Feature gate ═══════════════════════════════════════════════════════════════════════════
 def test_disabled_feature_404s():
     from app.core.config import settings
     orig = settings.SECURE_LINKS_ENABLED
@@ -474,72 +642,88 @@ def test_disabled_feature_404s():
         settings.SECURE_LINKS_ENABLED = orig
 
 
-# ═══ Security audit: the shared transaction serializer never leaks a secure-link account ══════════
+# ═══ 10. Lookup helpers ═══════════════════════════════════════════════════════════════════════
 @pytest.mark.asyncio
-async def test_tx_serializer_redacts_secure_link_fields(db):
-    """`_t()` — read by the merchant's own transaction history AND the Admin 'All Transactions'
-    page — must expose no receiving account, proof or UTR for a SECURE_LINK row, even though the
-    row carries admin_ref for daily-credit accounting."""
+async def test_get_active_session_for_tx(db):
     merchant = await _merchant(db); admin = await _admin(db)
-    await _account(db, "ACC1")
+    await _account(db)
     gen = await _generate(db, merchant, admin)
-    r1 = await _activate(db, gen.raw_token, None)
-    await svc.submit_proof(db, raw_token=gen.raw_token, device_cookie=r1.device_secret,
-                           csrf_header=r1.csrf_token, utr="UTR777", proof_values=[PNG])
-    tx = (await db.execute(select(Transaction).where(Transaction.id == gen.session.transaction_id))).scalar_one()
-    assert tx.admin_ref == "ACC1"          # kept on the row for accounting
-    # full=False is the list path (and avoids async deferred-image loads in the test); the redaction
-    # runs in both modes, and these account/UTR fields are present in list mode when NOT redacted.
-    d = txr._t(tx, full=False)
-    for k in ("adminRef", "accountNumber", "ifsc", "bank", "accountHolder", "adminBankDetails",
-              "allocationSnapshot", "utr", "merchantRef", "adminUpiId"):
-        assert d[k] is None, f"_t leaked {k} for a secure-link row"
-    assert d["hasAdminBankImage"] is False
+    found = await svc.get_active_session_for_tx(db, gen.transaction.id)
+    assert found is not None and found.id == gen.session.id
+    # Revoke it — no active session should remain.
+    await svc.revoke(db, gen.session, by=admin.name, reason="test")
+    found2 = await svc.get_active_session_for_tx(db, gen.transaction.id)
+    assert found2 is None
 
 
-# ═══ Phase 2: atomic capacity reservation ═════════════════════════════════════════════════════════
 @pytest.mark.asyncio
-async def test_selection_reserves_capacity_and_blocks_overcommit(db):
-    """Selecting an account tags the deposit with admin_ref, consuming that account's daily credit.
-    A second request that would exceed the remaining capacity cannot select the same account."""
-    merchant = await _merchant(db); admin = await _admin(db)
-    await _account(db, "ACC1", credit=6000.0)   # room for one 5000 deposit, not two
-    await _generate(db, merchant, admin, amount=5000.0, player="P-A")   # reserves 5000
-    resB = await _create(db, merchant, amount=5000.0, player="P-B")
-    with pytest.raises(svc.SecureLinkError) as e:
-        await svc.select_account(db, resB.session, account_ref="ACC1", admin=admin, ttl_minutes=15)
-    assert e.value.code == "account_capacity"
-
-
-# ═══ Phase 3: deposit integrity ═══════════════════════════════════════════════════════════════════
-@pytest.mark.asyncio
-async def test_replacement_does_not_duplicate_deposit(db):
+async def test_get_session_for_tx_returns_latest(db):
     merchant = await _merchant(db); admin = await _admin(db)
     await _account(db, "ACC1"); await _account(db, "ACC2")
     gen = await _generate(db, merchant, admin, account_ref="ACC1")
-    await svc.replace(db, gen.session, account_ref="ACC2", admin=admin, reason="x", ttl_minutes=15)
-    # Two sessions, but still exactly ONE deposit transaction.
-    txs = (await db.execute(select(Transaction).where(Transaction.type == TxType.DEPOSIT_REQUEST))).scalars().all()
-    assert len(txs) == 1
-    sessions = (await db.execute(select(SecurePaymentSession))).scalars().all()
-    assert len(sessions) == 2
+    # Reissue to create a second session.
+    acc2 = (await db.execute(
+        select(AccountMaster).where(AccountMaster.reference_number == "ACC2")
+    )).scalar_one()
+    result = await svc.reissue_link(db, gen.transaction, acc2, admin=admin, reason="x",
+                                    ttl_minutes=15, max_openings=3)
+    latest = await svc.get_session_for_tx(db, gen.transaction.id)
+    assert latest is not None and latest.id == result.session.id
 
 
+# ═══ 11. Normal deposit still works (no secure session created) ═════════════════════════════
+@pytest.mark.asyncio
+async def test_normal_deposit_has_no_secure_session(db):
+    merchant = await _merchant(db)
+    await _account(db)
+    tx = await _deposit(db, merchant, deposit_type="BANK")
+    # No link generation without an explicit call — the session table stays empty.
+    session = await svc.get_session_for_tx(db, tx.id)
+    assert session is None
+
+
+@pytest.mark.asyncio
+async def test_cdm_deposit_not_eligible(db):
+    merchant = await _merchant(db)
+    tx = await _deposit(db, merchant, deposit_type="CDM")
+    assert not svc.is_eligible_for_secure_link(tx)
+
+
+@pytest.mark.asyncio
+async def test_card_deposit_not_eligible(db):
+    merchant = await _merchant(db)
+    for card_type in ("CARD", "CREDIT_CARD", "DEBIT_CARD"):
+        tx = await _deposit(db, merchant, deposit_type=card_type)
+        assert not svc.is_eligible_for_secure_link(tx), f"{card_type} should not be eligible"
+
+
+# ═══ 12. Accounting status semantics ════════════════════════════════════════════════════════
 def test_accounting_status_semantics():
     """Approved secure deposits count toward completed totals; rejected ones never do."""
     assert TxStatus.DEPOSITED in txr._COMPLETED_STATUSES
     assert TxStatus.REJECTED not in txr._COMPLETED_STATUSES
 
 
+# ═══ 13. Token encryption ═══════════════════════════════════════════════════════════════════
 @pytest.mark.asyncio
-async def test_normal_deposit_still_works(db):
-    from app.schemas.schemas import DepositCreate
-    merchant = await _merchant(db)
+async def test_token_is_encrypted_when_key_set(db, monkeypatch):
+    from cryptography.fernet import Fernet as _Fernet
+    from app.core import secure_links as sl
+    _f = _Fernet(_Fernet.generate_key())
+    monkeypatch.setattr(sl, "_get_fernet", lambda: _f)
+    merchant = await _merchant(db); admin = await _admin(db)
     await _account(db)
-    out = await txr.create_deposit(
-        DepositCreate(amount=1000.0, depositType="BANK", memberName="M", memberId="MBR9",
-                      accountType="Current Account", accountNumber="123", ifsc="HDFC0001234",
-                      bankName="HDFC Bank", accountHolder="M"),
-        db, merchant)
-    assert out["type"] == TxType.DEPOSIT_REQUEST
-    assert (await db.execute(select(SecurePaymentSession))).scalars().first() is None
+    gen = await _generate(db, merchant, admin)
+    assert gen.session.link_token.startswith("enc:v1:")
+    # Decryption round-trips to the raw token.
+    decrypted = sl.decrypt_token(gen.session.link_token)
+    assert decrypted == gen.raw_token
+
+
+def test_plaintext_fallback_when_no_key():
+    from app.core import secure_links as sl
+    raw = sl.new_token()
+    stored = sl.encrypt_token(raw)
+    # Without a key, stored == raw (no enc: prefix) or is the raw value.
+    recovered = sl.decrypt_token(stored)
+    assert recovered == raw

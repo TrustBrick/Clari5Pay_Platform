@@ -1,13 +1,16 @@
 """Secure Payment Link endpoints.
 
-Three audiences, three trust levels:
+Two audiences remain here:
 
-* **Merchant** (JWT) — creates a deposit + link and reads a REDACTED status view. Never bank
-  details, proofs, UTR or tokens.
 * **Player** (UNauthenticated) — opens the hosted page, is shown bank details on the bound device,
   submits a UTR + screenshot. Device binding + CSRF use self-contained cookies scoped to these
   endpoints; they do not touch the JWT auth system. Every player response is sent ``no-store``.
-* **Admin** (JWT) — monitors links, the access timeline and proofs, revokes, and verifies.
+* **Admin** (JWT) — READ-ONLY monitoring via Secure Bank Distribution: list, detail, activity
+  timeline and notification feed. All mutations (account assignment, revoke, reissue, verify)
+  happen through the normal deposit transaction endpoints in ``transactions.py``.
+
+The merchant has NO endpoints here — they use the standard Deposit Request form. Secure links are
+generated automatically when an Admin assigns a bank account to an eligible deposit.
 
 The whole feature is gated by ``settings.secure_links_enabled`` so production stays inert until an
 operator opts in (every endpoint 404s when off, so the surface simply does not exist).
@@ -19,16 +22,13 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.core.deps import get_current_admin, get_current_user
-from app.core.ratelimit import client_ip, rate_limit, rate_limit_user
+from app.core.deps import get_current_admin
+from app.core.ratelimit import client_ip, rate_limit
 from app.db.session import get_db
 from app.models.models import (
-    SecurePaymentAccess, SecurePaymentSession, Transaction, User, UserRole,
+    SecurePaymentAccess, SecurePaymentSession, Transaction, User,
 )
-from app.schemas.schemas import (
-    SecureAccountSelect, SecureLinkCreate, SecureProofSubmit, SecureReplace, SecureRevoke,
-    SecureVerify,
-)
+from app.schemas.schemas import SecureProofSubmit
 from app.services import secure_payments as svc
 
 router = APIRouter(prefix="/api/secure-payments", tags=["secure-payments"])
@@ -62,63 +62,6 @@ def _set_player_cookie(resp: Response, name: str, value: str, *, http_only: bool
         key=name, value=value, max_age=ttl_minutes * 60, path=COOKIE_PATH,
         httponly=http_only, secure=settings.SECURE_COOKIE_SECURE, samesite="strict",
     )
-
-
-# ══════════════════════════════════════ MERCHANT ══════════════════════════════════════
-def _merchant_creator(current_user: User = Depends(get_current_user)) -> User:
-    """A MERCHANT who may raise deposits. Supervisors/Managers are approval-only and may not create
-    (mirrors the deposit endpoint's checker rule)."""
-    if current_user.role != UserRole.MERCHANT:
-        raise HTTPException(status_code=403, detail="Merchant access required.")
-    if str(current_user.merchant_role or "").upper() in ("SUPERVISOR", "MANAGER"):
-        raise HTTPException(status_code=403,
-                            detail="Supervisors and Managers cannot create payment links.")
-    return current_user
-
-
-@router.post("/create", dependencies=[
-    Depends(require_enabled),
-    Depends(rate_limit_user(settings.RL_DEPOSIT_PER_MIN, 60, "secure-create")),
-])
-async def create_link(
-    data: SecureLinkCreate,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(_merchant_creator),
-):
-    """Create a deposit REQUEST. No account is chosen and NO link is generated here — the request
-    waits in the Admin's Secure Bank Distribution queue until an Admin selects the receiving account
-    (see the admin select-account endpoint). Returns the redacted status view (link is null)."""
-    try:
-        res = await svc.create_session(
-            db, merchant=current_user,
-            player_reference=data.playerReference, amount=data.amount,
-            max_openings=settings.SECURE_LINK_MAX_OPENINGS,
-        )
-    except svc.SecureLinkError as err:
-        raise _raise(err)
-    return svc.serialize_merchant(res.session, res.transaction)
-
-
-@router.get("/mine", dependencies=[Depends(require_enabled)])
-async def my_links(
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    """The merchant's own links — redacted (status + tracking only)."""
-    if current_user.role != UserRole.MERCHANT:
-        raise HTTPException(status_code=403, detail="Merchant access required.")
-    rows = (await db.execute(
-        select(SecurePaymentSession)
-        .where(SecurePaymentSession.merchant_id == current_user.id)
-        .order_by(SecurePaymentSession.id.desc())
-        .limit(200)
-    )).scalars().all()
-    tx_ids = [r.transaction_id for r in rows]
-    tx_map = {}
-    if tx_ids:
-        for t in (await db.execute(select(Transaction).where(Transaction.id.in_(tx_ids)))).scalars().all():
-            tx_map[t.id] = t
-    return [svc.serialize_merchant(r, tx_map.get(r.transaction_id)) for r in rows]
 
 
 # ══════════════════════════════════════ PLAYER (unauthenticated) ══════════════════════════════════════
@@ -260,148 +203,6 @@ async def admin_activity(
         .order_by(SecurePaymentAccess.id.asc())
     )).scalars().all()
     return [svc.serialize_activity(r) for r in rows]
-
-
-@admin_router.get("/{session_id}/eligible-accounts", dependencies=[Depends(require_enabled)])
-async def admin_eligible_accounts(
-    session_id: int,
-    db: AsyncSession = Depends(get_db),
-    _admin: User = Depends(get_current_admin),
-):
-    """The receiving accounts the Admin may select for this request (with eligibility + masked
-    numbers). Shown on the account-selection screen."""
-    s = await _load(db, session_id)
-    return await svc.list_eligible_accounts(db, s.amount)
-
-
-@admin_router.post("/{session_id}/select-account", dependencies=[
-    Depends(require_enabled),
-    Depends(rate_limit_user(settings.RL_APPROVAL_PER_MIN, 60, "secure-select")),
-])
-async def admin_select_account(
-    session_id: int, data: SecureAccountSelect,
-    db: AsyncSession = Depends(get_db),
-    admin: User = Depends(get_current_admin),
-):
-    """Admin selects the receiving account and GENERATES the secure link for a pending request.
-    The session row is locked for the duration so two Admins cannot assign conflicting accounts."""
-    from app.api.routes.system_logs import log_event, record_audit
-    from app.models.models import Notification
-    # Lock the row: the status check inside select_account then serializes concurrent selections.
-    s = (await db.execute(
-        select(SecurePaymentSession).where(SecurePaymentSession.id == session_id).with_for_update()
-    )).scalar_one_or_none()
-    if s is None:
-        raise HTTPException(status_code=404, detail="Secure payment link not found.")
-    try:
-        await svc.select_account(db, s, account_ref=data.accountRef, admin=admin,
-                                 ttl_minutes=settings.SECURE_LINK_TTL_MINUTES)
-    except svc.SecureLinkError as err:
-        raise _raise(err)
-    await record_audit(db, "SECURE_ACCOUNT_SELECTED", actor=admin, entity_type="secure_link",
-                       entity_id=s.id, new=data.accountRef)
-    await log_event(db, "SECURE_LINK_GENERATED",
-                    f"Secure link #{s.id} generated by {admin.name} (account {data.accountRef})", actor=admin)
-    # Tell the merchant the link is ready (status only — never the account).
-    db.add(Notification(user_id=s.merchant_id,
-                        message=f"Your secure payment link for {s.player_reference} is ready to share.",
-                        icon="🔗"))
-    tx = (await db.execute(select(Transaction).where(Transaction.id == s.transaction_id))).scalar_one_or_none()
-    return svc.serialize_admin(s, tx, with_details=True)
-
-
-@admin_router.post("/{session_id}/replace", dependencies=[
-    Depends(require_enabled),
-    Depends(rate_limit_user(settings.RL_APPROVAL_PER_MIN, 60, "secure-replace")),
-])
-async def admin_replace(
-    session_id: int, data: SecureReplace,
-    db: AsyncSession = Depends(get_db),
-    admin: User = Depends(get_current_admin),
-):
-    """Revoke a link and issue a replacement bound to a newly selected account. The original
-    session + its access history are preserved; the new session is independent."""
-    from app.api.routes.system_logs import log_event, record_audit
-    from app.models.models import Notification
-    s = (await db.execute(
-        select(SecurePaymentSession).where(SecurePaymentSession.id == session_id).with_for_update()
-    )).scalar_one_or_none()
-    if s is None:
-        raise HTTPException(status_code=404, detail="Secure payment link not found.")
-    try:
-        new_session, _ = await svc.replace(db, s, account_ref=data.accountRef, admin=admin,
-                                           reason=data.reason, ttl_minutes=settings.SECURE_LINK_TTL_MINUTES)
-    except svc.SecureLinkError as err:
-        raise _raise(err)
-    await record_audit(db, "SECURE_LINK_REPLACED", actor=admin, entity_type="secure_link",
-                       entity_id=s.id, new=f"-> #{new_session.id} ({data.accountRef})", reason=data.reason)
-    await log_event(db, "SECURE_LINK_REPLACED",
-                    f"Secure link #{s.id} replaced by #{new_session.id} ({admin.name})", actor=admin)
-    db.add(Notification(user_id=new_session.merchant_id,
-                        message=f"Your secure payment link for {new_session.player_reference} was reissued.",
-                        icon="🔗"))
-    tx = (await db.execute(select(Transaction).where(Transaction.id == new_session.transaction_id))).scalar_one_or_none()
-    return svc.serialize_admin(new_session, tx, with_details=True)
-
-
-@admin_router.post("/{session_id}/revoke", dependencies=[
-    Depends(require_enabled),
-    Depends(rate_limit_user(settings.RL_APPROVAL_PER_MIN, 60, "secure-revoke")),
-])
-async def admin_revoke(
-    session_id: int, data: SecureRevoke,
-    db: AsyncSession = Depends(get_db),
-    admin: User = Depends(get_current_admin),
-):
-    from app.api.routes.system_logs import log_event, record_audit
-    from app.models.models import Notification
-    s = await _load(db, session_id)
-    await svc.revoke(db, s, by=admin.name, reason=data.reason)
-    await record_audit(db, "SECURE_LINK_REVOKED", actor=admin, entity_type="secure_link",
-                       entity_id=s.id, reason=data.reason)
-    await log_event(db, "SECURE_LINK_REVOKED",
-                    f"Secure link #{s.id} revoked by {admin.name}", actor=admin)
-    # Merchant sees status only.
-    db.add(Notification(user_id=s.merchant_id,
-                        message=f"Your secure payment link for {s.player_reference} was revoked.",
-                        icon="🔗"))
-    return svc.serialize_admin(s, None, with_details=False)
-
-
-@admin_router.post("/{session_id}/verify", dependencies=[
-    Depends(require_enabled),
-    Depends(rate_limit_user(settings.RL_APPROVAL_PER_MIN, 60, "secure-verify")),
-])
-async def admin_verify(
-    session_id: int, data: SecureVerify,
-    db: AsyncSession = Depends(get_db),
-    admin: User = Depends(get_current_admin),
-):
-    """Section D: approve → deposit DEPOSITED; reject → deposit REJECTED (remark mandatory).
-    Merchant is notified with status only."""
-    from app.api.routes.system_logs import log_event, record_audit
-    from app.models.models import Notification
-    s = await _load(db, session_id)
-    try:
-        await svc.verify(db, s, decision=data.decision, remark=data.remark, actor=admin)
-    except svc.SecureLinkError as err:
-        raise _raise(err)
-    decision = (data.decision or "").lower()
-    action = "SECURE_DEPOSIT_APPROVED" if decision == "approve" else "SECURE_DEPOSIT_REJECTED"
-    await record_audit(db, action, actor=admin, entity_type="secure_link", entity_id=s.id,
-                       new=s.status, reason=data.remark)
-    await log_event(db, action, f"Secure link #{s.id} {decision} by {admin.name}", actor=admin)
-    verb = "approved and credited" if decision == "approve" else "rejected"
-    db.add(Notification(user_id=s.merchant_id,
-                        message=f"Your secure deposit for {s.player_reference} was {verb}.",
-                        icon="✓" if decision == "approve" else "✕"))
-    tx = (await db.execute(select(Transaction).where(Transaction.id == s.transaction_id))).scalar_one_or_none()
-    # On approval the deposit is credited to the Admin-selected account — run the same Highest-Credit
-    # breach check the normal deposit-completion path uses (reads tx.admin_ref; no Request needed).
-    if decision == "approve" and tx is not None:
-        from app.api.routes.transactions import _track_account_credit
-        await _track_account_credit(db, tx, admin, None)
-    return svc.serialize_admin(s, tx, with_details=True)
 
 
 @admin_router.get("/feed/notifications", dependencies=[Depends(require_enabled)])

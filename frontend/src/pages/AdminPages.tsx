@@ -19,7 +19,7 @@ import { useAuth } from '../context/AuthContext';
 import { usePoll, PRESENCE_POLL_MS, useActivitySignal } from '../utils/usePoll';
 import { usePresenceStream } from '../utils/sse';
 import { transactionAPI, userAPI, accountAPI, adminUpiAPI, systemLogAPI, auditLogAPI, newsAPI, whatsappAPI, telegramAPI, demoAPI, activeUsersAPI, fetchAllPages, securePaymentsAPI } from '../services/api';
-import type { TxQuery, TxPagedQuery, WhatsappSettings, WhatsappStats, TelegramStatus, SecureLinkAdminRow, SecureActivity, SecureEligibleAccount } from '../services/api';
+import type { TxQuery, TxPagedQuery, WhatsappSettings, WhatsappStats, TelegramStatus, SecureLinkAdminRow, SecureActivity } from '../services/api';
 import type { SystemLogEntry, AuditLogEntry, NewsPost, GlobalStatusCounts, MerchantAnalyticsRow } from '../types';
 import { useToast } from '../context/ToastContext';
 import type { Transaction, User, Account, AccountBalance, AccountLedgerEntry, AllocationDecision, PayoutAllocation, AccountUsers, AccountUser, MerchantBalance, MerchantStats, GlobalSummary, AdminUpi, ActiveUsersData, ReportRow } from '../types';
@@ -3765,15 +3765,10 @@ const sbdLabel = (s: string) =>
   ({ PENDING_ACCOUNT: 'Awaiting account', ACTIVE: 'Active', PROOF_SUBMITTED: 'Proof submitted',
      COMPLETED: 'Completed', REJECTED: 'Rejected', EXPIRED: 'Expired', REVOKED: 'Revoked' } as Record<string, string>)[s] || s;
 
-const SbdDetail: React.FC<{ id: number; onClose: () => void; onChanged: () => void }> = ({ id, onClose, onChanged }) => {
+const SbdDetail: React.FC<{ id: number; onClose: () => void; onChanged: () => void }> = ({ id, onClose }) => {
   const { showToast } = useToast();
   const [detail, setDetail] = useState<SecureLinkAdminRow | null>(null);
   const [activity, setActivity] = useState<SecureActivity[]>([]);
-  const [remark, setRemark] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [eligible, setEligible] = useState<SecureEligibleAccount[]>([]);
-  const [selectedRef, setSelectedRef] = useState('');
-  const [replaceMode, setReplaceMode] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -3783,51 +3778,13 @@ const SbdDetail: React.FC<{ id: number; onClose: () => void; onChanged: () => vo
   }, [id, showToast]);
   useEffect(() => { load(); }, [load]);
 
-  // Load the eligible-account list whenever an account must be chosen (pending request or replace).
-  const needPick = detail?.status === 'PENDING_ACCOUNT' || replaceMode;
-  useEffect(() => {
-    if (!needPick) return;
-    securePaymentsAPI.eligibleAccounts(id).then(setEligible).catch(() => setEligible([]));
-  }, [id, needPick]);
-
-  const act = async (fn: () => Promise<unknown>, ok: string) => {
-    setBusy(true);
-    try { await fn(); showToast(ok, 'success'); setReplaceMode(false); setSelectedRef(''); await load(); onChanged(); }
-    catch (e: any) { showToast(e?.response?.data?.detail || 'Action failed', 'error'); }
-    finally { setBusy(false); }
-  };
-
   const bank = detail?.bankDetails || {};
-  const isPending = detail?.status === 'PENDING_ACCOUNT';
-  const canDecide = detail?.status === 'PROOF_SUBMITTED';
-  const canRevoke = detail?.status === 'ACTIVE' || detail?.status === 'PROOF_SUBMITTED';
-
-  const AccountPicker: React.FC<{ onConfirm: () => void; confirmLabel: string }> = ({ onConfirm, confirmLabel }) => (
-    <div style={{ display: 'grid', gap: 8 }}>
-      <div style={{ fontSize: 12, fontWeight: 700, color: T.textMuted }}>SELECT A RECEIVING ACCOUNT</div>
-      {eligible.length === 0 ? <span style={{ color: T.textMuted, fontSize: 13 }}>No accounts available.</span> :
-        eligible.map((a) => (
-          <label key={a.accountRef} style={{ display: 'flex', gap: 10, alignItems: 'center', padding: '10px 12px',
-            border: `1.5px solid ${selectedRef === a.accountRef ? T.blue : T.border}`, borderRadius: 10,
-            opacity: a.eligible ? 1 : 0.55, cursor: a.eligible ? 'pointer' : 'not-allowed' }}>
-            <input type="radio" name="sbd-acc" disabled={!a.eligible} checked={selectedRef === a.accountRef}
-              onChange={() => setSelectedRef(a.accountRef)} />
-            <div style={{ flex: 1, fontSize: 13 }}>
-              <b>{a.bankName}</b> · {a.accountName}<br />
-              <span style={{ color: T.textMuted }}>{a.accountNumberMasked} · {a.ifsc} · {a.status}
-                {!a.eligible && a.reason ? ` · ${a.reason}` : ''}</span>
-            </div>
-          </label>
-        ))}
-      <Btn disabled={busy || !selectedRef} onClick={onConfirm} style={{ marginTop: 4 }}>{confirmLabel}</Btn>
-    </div>
-  );
 
   return (
-    <Modal title="Secure Payment Link" onClose={onClose} wide>
+    <Modal title="Secure Payment Link — Read-Only" onClose={onClose} wide>
       {!detail ? <LoadingScreen label="Loading…" /> : (
         <div style={{ display: 'grid', gap: 18 }}>
-          {/* A + B — deposit & link */}
+          {/* A + B — deposit & link status */}
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(150px,1fr))', gap: 10 }}>
             {[['Reference', detail.ref], ['Merchant', detail.merchantName], ['Player', detail.playerReference],
               ['Amount', fmt(detail.amount)], ['Status', sbdLabel(detail.status)],
@@ -3842,7 +3799,7 @@ const SbdDetail: React.FC<{ id: number; onClose: () => void; onChanged: () => vo
             ))}
           </div>
 
-          {/* Generated link (admin may copy; merchant also sees it) */}
+          {/* Generated link (admin may copy) */}
           {detail.link && (
             <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap',
               background: T.canvas, borderRadius: 10, padding: '10px 14px' }}>
@@ -3851,16 +3808,8 @@ const SbdDetail: React.FC<{ id: number; onClose: () => void; onChanged: () => vo
             </div>
           )}
 
-          {/* Account selection — a pending request needs an account before any link exists */}
-          {isPending && (
-            <div style={{ background: T.canvas, borderRadius: 10, padding: 14 }}>
-              <AccountPicker confirmLabel={busy ? 'Generating…' : 'Generate Secure Payment Link'}
-                onConfirm={() => act(() => securePaymentsAPI.selectAccount(detail.id, selectedRef), 'Secure link generated')} />
-            </div>
-          )}
-
-          {/* D — bank snapshot (admin-only) + proofs — only once an account is selected */}
-          {!isPending && (
+          {/* Bank snapshot (admin-only) + proofs */}
+          {detail.accountRef && (
           <div style={{ background: T.canvas, borderRadius: 10, padding: 14 }}>
             <div style={{ fontSize: 12, fontWeight: 700, color: T.textMuted, marginBottom: 8 }}>RECEIVING ACCOUNT (SENT TO PLAYER)</div>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(140px,1fr))', gap: 8, fontSize: 13 }}>
@@ -3883,7 +3832,7 @@ const SbdDetail: React.FC<{ id: number; onClose: () => void; onChanged: () => vo
           </div>
           )}
 
-          {/* C — activity timeline */}
+          {/* Activity timeline */}
           <div>
             <div style={{ fontSize: 12, fontWeight: 700, color: T.textMuted, marginBottom: 8 }}>PLAYER ACCESS ACTIVITY</div>
             <div style={{ display: 'grid', gap: 6 }}>
@@ -3900,34 +3849,10 @@ const SbdDetail: React.FC<{ id: number; onClose: () => void; onChanged: () => vo
             </div>
           </div>
 
-          {/* D actions — verify (remark mandatory on reject) + revoke + revoke-and-replace */}
-          {(canDecide || canRevoke) && (
-            <div style={{ borderTop: `1px solid ${T.border}`, paddingTop: 14, display: 'grid', gap: 10 }}>
-              <Input label="Remark (required to reject / replace reason)" value={remark} onChange={(e) => setRemark(e.target.value)}
-                placeholder="Reason / note" />
-              <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-                {canDecide && <Btn variant="success" disabled={busy}
-                  onClick={() => act(() => securePaymentsAPI.verify(detail.id, 'approve', remark), 'Deposit approved')}>Approve</Btn>}
-                {canDecide && <Btn variant="danger" disabled={busy}
-                  onClick={() => { if (!remark.trim()) { showToast('A remark is required to reject', 'error'); return; }
-                    act(() => securePaymentsAPI.verify(detail.id, 'reject', remark), 'Deposit rejected'); }}>Reject</Btn>}
-                {canRevoke && <Btn variant="dark" disabled={busy}
-                  onClick={() => act(() => securePaymentsAPI.revoke(detail.id, remark), 'Link revoked')}>Revoke link</Btn>}
-                {canRevoke && <Btn variant="ghost" disabled={busy}
-                  onClick={() => setReplaceMode((v) => !v)}>{replaceMode ? 'Cancel replace' : 'Revoke & Replace'}</Btn>}
-              </div>
-              {replaceMode && (
-                <div style={{ background: T.canvas, borderRadius: 10, padding: 14, marginTop: 4 }}>
-                  <p style={{ fontSize: 12, color: T.textMuted, marginBottom: 10 }}>
-                    Revokes this link and issues a new one bound to the account you select. The original
-                    session and its history are preserved.
-                  </p>
-                  <AccountPicker confirmLabel={busy ? 'Replacing…' : 'Revoke & Replace link'}
-                    onConfirm={() => act(() => securePaymentsAPI.replace(detail.id, selectedRef, remark), 'Link replaced')} />
-                </div>
-              )}
-            </div>
-          )}
+          {/* Read-only notice */}
+          <div style={{ padding: '10px 14px', background: T.canvas, borderRadius: 10, fontSize: 12, color: T.textMuted }}>
+            Account selection, approval, rejection and revoke actions are managed through the normal deposit transaction screens.
+          </div>
         </div>
       )}
     </Modal>
@@ -3951,7 +3876,7 @@ export const SecureBankDistributionPage: React.FC = () => {
         <div style={{ padding: '16px 18px', borderBottom: `1px solid ${T.border}` }}>
           <h3 style={{ fontSize: 15 }}>Secure Bank Distribution</h3>
           <p style={{ color: T.textMuted, fontSize: 12, marginTop: 2 }}>
-            Deposit requests, link activity, payment proofs and verification.
+            Read-only monitoring of secure payment links, activity and proofs. Actions are on the deposit screens.
           </p>
         </div>
         {loading ? <LoadingScreen label="Loading links…" /> : rows.length === 0 ? (

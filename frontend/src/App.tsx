@@ -14,7 +14,6 @@ import {
   MerchantDashboard, DepositManagement, WithdrawalManagement, SettlementManagement,
   TransactionHistory, BalancePage, RiskPage, MerchantSupportChat, ProfilePage,
   CancelRequestPage, TemplatesPage, NewsPage, ReportsPage, ApprovalsPage, NotificationsPage,
-  SecureLinksPage,
 } from './pages/MerchantPages';
 import { AdminReportsPage } from './pages/ReportsPage';
 import {
@@ -74,9 +73,7 @@ const pageAllowed = (user: { role: string; merchantRole?: string | null }, page:
   if (role === 'ADMIN') return page.startsWith('admin-');
   // MERCHANT — no admin/SA pages.
   if (page.startsWith('sa-') || page.startsWith('admin-')) return false;
-  // Secure Payment Links — feature-flagged; approval-only roles (Supervisor/Manager) cannot create.
-  if (page === 'secure-links')
-    return SECURE_LINKS_ENABLED && !['SUPERVISOR', 'MANAGER'].includes(String(user.merchantRole || '').toUpperCase());
+  // Secure Payment Links — removed: merchants use the normal deposit form; no separate page.
   // KYC Update is restricted to the Data Operator, Supervisor and Manager merchant roles. The
   // Data Operator performs the verifications; Supervisor and Manager are read-only (see KYCPage).
   if (page === 'kyc') return ['DEO', 'SUPERVISOR', 'MANAGER'].includes(String(user.merchantRole || '').toUpperCase());
@@ -187,7 +184,6 @@ const App: React.FC = () => {
     const map: Record<string, React.ReactNode> = {
       dashboard: <MerchantDashboard {...props} />,
       deposit: <DepositManagement {...props} />,
-      ...(SECURE_LINKS_ENABLED ? { 'secure-links': <SecureLinksPage {...props} /> } : {}),
       withdrawal: <WithdrawalManagement {...props} />,
       settlement: <SettlementManagement {...props} />,
       approvals: <ApprovalsPage user={user} />,

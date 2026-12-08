@@ -91,6 +91,14 @@ class Settings(BaseSettings):
     # Set the device-binding / CSRF cookies with the Secure flag (HTTPS-only). Keep true in every
     # real deployment; a local HTTP dev box may set it false so the cookie is accepted over http.
     SECURE_COOKIE_SECURE: bool = True
+    # Fernet key for encrypting link tokens at rest. 32-byte URL-safe base64 or a raw 32-char
+    # string. Empty → tokens stored in plaintext (acceptable for local dev; rejected on startup in
+    # a protected environment when SECURE_LINKS_ENABLED is true).
+    SECURE_LINK_ENC_KEY: str = ""
+    # Server-side redaction: when true, the merchant-facing transaction serializer strips the bank
+    # account details from every deposit that has a secure link session, so the merchant never sees
+    # the receiving account even if the portal is compromised.
+    MERCHANT_BANK_REDACTION: bool = False
 
     # ── Rate limits for sensitive / costly endpoints (max requests per 60-second window) ──
     # Per authenticated user (see app/core/ratelimit.rate_limit_user). Env-tunable so a stack can
@@ -300,6 +308,9 @@ def validate_security_config(s: "Settings" = settings) -> None:
     Rejects a missing/empty secret, the shipped default, any committed placeholder, and a secret
     shorter than ``MIN_SECRET_KEY_LENGTH``. A non-protected environment (local development) is left
     untouched so the default remains usable there. Never prints the configured secret.
+
+    Also rejects an enabled Secure Links feature without an encryption key in a protected
+    environment — tokens would be stored in plaintext on a live database.
     """
     env = (s.ENVIRONMENT or "").strip().lower()
     if env not in PROTECTED_ENVIRONMENTS:
@@ -320,4 +331,11 @@ def validate_security_config(s: "Settings" = settings) -> None:
         raise InsecureConfigurationError(
             f"SECRET_KEY is too short for the '{env}' environment "
             f"(minimum {MIN_SECRET_KEY_LENGTH} characters)."
+        )
+    if s.SECURE_LINKS_ENABLED and not (s.SECURE_LINK_ENC_KEY or "").strip():
+        raise InsecureConfigurationError(
+            f"SECURE_LINKS_ENABLED is true but SECURE_LINK_ENC_KEY is not set in the '{env}' "
+            "environment. Link tokens would be stored in plaintext. Generate a 32-byte key with "
+            "`python -c \"import secrets; print(secrets.token_urlsafe(32))\"` and set "
+            "SECURE_LINK_ENC_KEY via the environment."
         )
