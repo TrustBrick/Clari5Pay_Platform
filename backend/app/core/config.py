@@ -102,6 +102,19 @@ class Settings(BaseSettings):
     #   python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
     SECURE_LINK_ENC_KEY: str = ""
 
+    # ── Merchant Device Exclusion (Secure Payment Links hardening) ──
+    # A browser/device that has ever authenticated as a Merchant/Admin/Super Admin is marked with a
+    # long-lived cookie (see app/core/merchant_device.py) and is refused the player-side secure-link
+    # endpoints on that same device, even after logout. Domain empty = host-only cookie (safe default
+    # for local/dev, where there is no shared registrable domain to scope it to). A real deployment
+    # with the merchant portal and the player pay-page on sibling subdomains of the SAME parent
+    # domain must set this to ".<parent-domain>" so one cookie covers both origins.
+    MERCHANT_DEVICE_COOKIE_DOMAIN: str = ""
+    # Deliberately independent of the JWT session lifetime (ACCESS_TOKEN_EXPIRE_MINUTES /
+    # ADMIN_TOKEN_EXPIRE_DAYS): the device marker must outlive logout, so the block is not undone by
+    # signing out and back in.
+    MERCHANT_DEVICE_COOKIE_DAYS: int = 365
+
     # ── Merchant bank-detail redaction (legacy deposit flow) ──
     # When true, the shared transaction serializer strips receiving-bank details, bank images,
     # admin UPI/reference, allocation snapshot, the player/deposit UTR and the admin-attached account

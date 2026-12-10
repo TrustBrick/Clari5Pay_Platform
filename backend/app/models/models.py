@@ -747,6 +747,27 @@ class SecurePaymentAccess(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
 
 
+class MerchantDevice(Base):
+    """A browser profile that has ever authenticated as a Merchant/Admin/Super Admin — the
+    Merchant Device Exclusion marker for Secure Payment Links.
+
+    One row per browser profile, never per login: a repeat login from the same browser reuses the
+    SAME row (``user_id``/``last_seen_at`` are updated, the marker itself is never rotated), so the
+    exclusion survives logout and re-login. Only the SHA-256 hash of the device marker is stored;
+    the raw value lives only in the caller's HttpOnly cookie and is never written to the database or
+    any log. A device is excluded from the player-side secure-link endpoints by its mere presence
+    here — there is no "active"/"revoked" state, deliberately: unregistering a device is an
+    operational (DB) action, not something exposed to any API.
+    """
+    __tablename__ = "merchant_devices"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    device_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), index=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+
+
 class WhatsAppLog(Base):
     """Delivery log for the WhatsApp notification integration — one row per attempt."""
     __tablename__ = "whatsapp_logs"

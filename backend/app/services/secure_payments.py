@@ -32,10 +32,13 @@ from typing import Optional
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core import merchant_device as mdev
 from app.core import proofs as proofs_mod
 from app.core import secure_links as sl
 from app.core import storage
 from app.core.config import settings
+from app.core.revocation import is_jti_revoked
+from app.core.security import decode_token, token_jti, token_version_matches
 from app.models.models import (
     AccountMaster, AdminUpi, Notification, SecurePaymentAccess, SecurePaymentSession, Transaction,
     TxStatus, User, UserRole,
@@ -79,6 +82,7 @@ EV_REPLACED = "LINK_REPLACED"
 EV_APPROVED = "PROOF_APPROVED"
 EV_REJECTED = "PROOF_REJECTED"
 EV_UNAUTH = "UNAUTHORIZED_ACCESS"
+EV_MERCHANT_BLOCKED = "MERCHANT_DEVICE_BLOCKED"
 
 _EVENT_LABEL = {
     EV_ACCOUNT: "Receiving account assigned",
@@ -93,6 +97,7 @@ _EVENT_LABEL = {
     EV_APPROVED: "Payment proof approved",
     EV_REJECTED: "Payment proof rejected",
     EV_UNAUTH: "Unauthorized access attempt",
+    EV_MERCHANT_BLOCKED: "Merchant/admin device blocked",
 }
 
 # A UTR / bank reference: 6–64 letters, digits, "/" or "-". Never silently truncated.
@@ -144,6 +149,77 @@ async def log_access(
         user_agent=user_agent,
         detail=(detail or "")[:255] or None,
     ))
+
+
+# ── Merchant Device Exclusion ────────────────────────────────────────────────────────────────────
+# A browser that has ever authenticated as a Merchant/Admin/Super Admin must never reach the
+# player-side bank details, UTR or proof on that same device — see app/core/merchant_device.py.
+# This check runs FIRST in every player-facing function below, before any lookup that could reveal
+# whether the token is real, and before any mutation (opening count, device binding).
+async def _merchant_or_admin_bearer(db: AsyncSession, auth_header: Optional[str]) -> bool:
+    """True iff `auth_header` is a currently-valid "Bearer <jwt>" for an active Merchant/Admin/
+    Super Admin. A merchant who is still logged in on this device is blocked even if their cookie
+    marker was somehow lost (e.g. a cleared cookie jar that kept localStorage), because the bearer
+    token itself proves who is asking. Mirrors every check app.core.deps.get_current_user performs
+    (active, token_version, per-session jti revocation) so a token /logout already revoked here is
+    never treated as "live"."""
+    if not auth_header or not auth_header.lower().startswith("bearer "):
+        return False
+    raw = auth_header[7:].strip()
+    payload = decode_token(raw)
+    if not payload or payload.get("sub") is None:
+        return False
+    user = (await db.execute(
+        select(User).where(User.id == int(payload["sub"]))
+    )).scalar_one_or_none()
+    if user is None or not user.active or not token_version_matches(payload, user):
+        return False
+    if await is_jti_revoked(db, token_jti(payload)):
+        return False
+    return user.role in (UserRole.MERCHANT, UserRole.ADMIN, UserRole.SUPER_ADMIN)
+
+
+async def _merchant_device_blocked(
+    db: AsyncSession, *, merchant_marker: Optional[str], auth_header: Optional[str],
+) -> bool:
+    """Whether THIS request must be refused as a merchant/admin device. Fails CLOSED: any error
+    while classifying the device is treated as blocked, never as allowed — the inverse of every
+    other helper in this module, which fails safe toward the player."""
+    try:
+        if await _merchant_or_admin_bearer(db, auth_header):
+            return True
+        return await mdev.is_registered(db, merchant_marker)
+    except Exception:
+        return True
+
+
+async def _find_session_by_token(db: AsyncSession, raw_token: Optional[str]) -> Optional[SecurePaymentSession]:
+    """Unlocked lookup used only to log a refusal — never for anything that changes state. Kept
+    separate from `_lock_by_token` so a storm of blocked requests cannot pile up row locks."""
+    if not raw_token or not isinstance(raw_token, str):
+        return None
+    return (await db.execute(
+        select(SecurePaymentSession).where(SecurePaymentSession.token_hash == sl.hash_value(raw_token))
+    )).scalar_one_or_none()
+
+
+async def _enforce_device_exclusion(
+    db: AsyncSession, *, raw_token: Optional[str], merchant_marker: Optional[str],
+    auth_header: Optional[str], ip: Optional[str] = None, user_agent: Optional[str] = None,
+) -> None:
+    """Raise the SAME "invalid link" error a nonexistent token gets, so a blocked merchant/admin
+    device can never distinguish a real-but-blocked link from a made-up one. Does not touch the
+    player's opening count or device binding either way."""
+    if not await _merchant_device_blocked(db, merchant_marker=merchant_marker, auth_header=auth_header):
+        return
+    session = await _find_session_by_token(db, raw_token)
+    if session is not None:
+        await log_access(db, session, EV_MERCHANT_BLOCKED, success=False, ip=ip, user_agent=user_agent,
+                         detail="merchant/admin device")
+        await notify_admins(
+            db, f"Merchant/admin device blocked · Deposit {await _tx_ref(db, session)} · "
+                f"Player {session.player_reference}", "⚠️")
+    raise SecureLinkError(404, "not_found", "This payment link is invalid.")
 
 
 # ── Admin notification fan-out ──────────────────────────────────────────────────────────────────
@@ -448,9 +524,14 @@ async def transaction_views(db: AsyncSession, refs: list[str], viewer: User) -> 
 
 
 # ── Validate (safe read — NEVER consumes an opening) ────────────────────────────────────────────
-async def validate(db: AsyncSession, raw_token: str, now: Optional[datetime] = None) -> dict:
+async def validate(
+    db: AsyncSession, raw_token: str, now: Optional[datetime] = None, *,
+    merchant_marker: Optional[str] = None, auth_header: Optional[str] = None,
+) -> dict:
     """Public, idempotent state read. Does not bind a device and does not count an opening, so a
     link preview or a refresh of the status page is harmless. Returns no bank details."""
+    await _enforce_device_exclusion(db, raw_token=raw_token, merchant_marker=merchant_marker,
+                                    auth_header=auth_header)
     now = now or datetime.utcnow()
     # Locked: this read may write the expiry, which must not overwrite a concurrent submission.
     session, _ = await _lock_by_token(db, raw_token)
@@ -472,6 +553,7 @@ async def activate(
     db: AsyncSession, *, raw_token: str, device_cookie: Optional[str],
     ip: Optional[str], user_agent: Optional[str],
     now: Optional[datetime] = None, grace_seconds: int = 45,
+    merchant_marker: Optional[str] = None, auth_header: Optional[str] = None,
 ) -> ActivateResult:
     """Open the payment page. The deposit and session rows are locked here, so concurrent
     activations serialize and cannot bypass the cap.
@@ -481,7 +563,12 @@ async def activate(
       * same device within `grace_seconds` of last access → a refresh, no increment;
       * same device, later → a new opening (blocked once the cap is reached);
       * different/absent device → rejected, no opening consumed, logged UNAUTHORIZED_ACCESS.
+
+    A merchant/admin device never reaches any of the above — it is refused first, before the
+    opening count or device binding changes at all.
     """
+    await _enforce_device_exclusion(db, raw_token=raw_token, merchant_marker=merchant_marker,
+                                    auth_header=auth_header, ip=ip, user_agent=user_agent)
     now = now or datetime.utcnow()
     session, tx = await _lock_by_token(db, raw_token)
 
@@ -542,10 +629,13 @@ async def activate(
 async def release_details(
     db: AsyncSession, *, raw_token: str, device_cookie: Optional[str],
     ip: Optional[str] = None, user_agent: Optional[str] = None, now: Optional[datetime] = None,
+    merchant_marker: Optional[str] = None, auth_header: Optional[str] = None,
 ) -> dict:
     """Return the receiving bank details to an ACTIVATED, device-matched player. This is the only
     place bank details reach a player. Does not increment the opening count (it is part of the
     opening already counted by `activate`)."""
+    await _enforce_device_exclusion(db, raw_token=raw_token, merchant_marker=merchant_marker,
+                                    auth_header=auth_header, ip=ip, user_agent=user_agent)
     now = now or datetime.utcnow()
     # Locked: this read may write the expiry, which must not overwrite a concurrent submission.
     session, tx = await _lock_by_token(db, raw_token)
@@ -583,11 +673,14 @@ async def submit_proof(
     db: AsyncSession, *, raw_token: str, device_cookie: Optional[str], csrf_header: Optional[str],
     utr: str, proof_values: list[str],
     ip: Optional[str] = None, user_agent: Optional[str] = None, now: Optional[datetime] = None,
+    merchant_marker: Optional[str] = None, auth_header: Optional[str] = None,
 ) -> dict:
     """Store the player's UTR + screenshot(s) on the SESSION (private), move the session to
     PROOF_SUBMITTED and the deposit to SLIP_SUBMITTED — the Admin's normal final-approval state, with
     no Supervisor/Manager hop — and alert Admins. After this, no further bank-detail access is
     possible."""
+    await _enforce_device_exclusion(db, raw_token=raw_token, merchant_marker=merchant_marker,
+                                    auth_header=auth_header, ip=ip, user_agent=user_agent)
     now = now or datetime.utcnow()
     # Locked, so a concurrent revoke / cancel / second submission cannot be overwritten.
     session, tx = await _lock_by_token(db, raw_token)
