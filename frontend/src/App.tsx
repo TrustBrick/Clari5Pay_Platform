@@ -8,7 +8,8 @@ import SessionManager from './components/SessionManager';
 import DemoBanner from './components/DemoBanner';
 import LoginPage from './pages/LoginPage';
 import PortalChooser from './pages/PortalChooser';
-import { PORTAL, IS_DEMO } from './utils/portal';
+import { PORTAL, IS_DEMO, SECURE_LINKS_ENABLED } from './utils/portal';
+import PlayerPaymentPage from './pages/PlayerPaymentPage';
 import {
   MerchantDashboard, DepositManagement, WithdrawalManagement, SettlementManagement,
   TransactionHistory, BalancePage, RiskPage, MerchantSupportChat, ProfilePage,
@@ -18,7 +19,7 @@ import { AdminReportsPage } from './pages/ReportsPage';
 import {
   AdminDashboard, AdminMerchantsPage, AdminTransactionsPage, AdminAccountsPage,
   SaDashboard, SaAdminsPage, SystemLogsPage, AuditLogsPage,
-  MerchantAnalyticsPage, WhatsAppSettingsPage, DemoToolsPage,
+  MerchantAnalyticsPage, WhatsAppSettingsPage, DemoToolsPage, SecureBankDistributionPage,
 } from './pages/AdminPages';
 import { AdminAgentDashboardPage, AdminAgentTransactionsPage, AdminAgentsPage } from './pages/AdminAgentPages';
 import { KYCPage } from './pages/KYCPage';
@@ -61,6 +62,8 @@ const pageAllowed = (user: { role: string; merchantRole?: string | null }, page:
   // (Admins run no verifications — the KYCPage renders read-only for a user with no merchantRole,
   // and the backend scopes the history across all businesses; see kyc.py _kyc_scope).
   if (page === 'kyc' && role === 'ADMIN') return true;
+  // Secure Bank Distribution — Admin only, feature-flagged.
+  if (page === 'admin-secure-dist') return SECURE_LINKS_ENABLED && role === 'ADMIN';
   // Admin Portal → Agent Management: READ-ONLY monitoring of the Merchant Agent Module. Demo-gated
   // like the module itself (the backend routes are only mounted when ENVIRONMENT=demo) and Admin
   // only. These pages expose no agent action — the Agent write APIs stay merchant-operator-only.
@@ -166,6 +169,11 @@ const App: React.FC = () => {
   // Best-effort; fires on interval + focus/visibility like the rest of the app.
   usePoll(() => { if (user) activeUsersAPI.heartbeat(); }, 25000);
 
+  // The 'pay' portal (secure.clari5pay.in) is the UNauthenticated player hosted page. It has no
+  // login, sidebar or header — it renders only the Secure Payment page, reading the token from the
+  // /pay/{token} path. Rendered before the auth gate below so no sign-in is ever required.
+  if (PORTAL === 'pay') return (<PlayerPaymentPage />);
+
   // app.win365jackpot.com is just a chooser that routes users to their dedicated portal.
   if (PORTAL === 'app') return (<><DemoBanner /><PortalChooser /></>);
   if (!user) return (<><DemoBanner /><LoginPage /></>);
@@ -222,6 +230,7 @@ const App: React.FC = () => {
       'admin-reports': <AdminReportsPage {...props} />,
       'admin-transactions': <AdminTransactionsPage />,
       'admin-accounts': <AdminAccountsPage />,
+      ...(SECURE_LINKS_ENABLED ? { 'admin-secure-dist': <SecureBankDistributionPage /> } : {}),
       // Admin → Agent Management (read-only). Demo-gated like the Merchant Agent Module; the keys
       // are inert on Production builds, where the backend routes do not exist either.
       ...(IS_DEMO ? {

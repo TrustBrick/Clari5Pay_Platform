@@ -1,5 +1,5 @@
 import type { NavItem, User, UserRole } from '../types';
-import { IS_DEMO } from './portal';
+import { IS_DEMO, SECURE_LINKS_ENABLED } from './portal';
 
 // The Blog module has been merged into News — there is no separate Blog menu.
 
@@ -41,6 +41,7 @@ export const NAV: Record<UserRole, NavItem[]> = {
     { key: 'admin-reports', icon: 'reports', label: 'Reports' },
     { key: 'admin-transactions', icon: 'transactions', label: 'All Transactions' },
     { key: 'admin-accounts', icon: 'account-management', label: 'Account Management' },
+    ...(SECURE_LINKS_ENABLED ? [{ key: 'admin-secure-dist', icon: 'account-management', label: 'Secure Bank Distribution' } as NavItem] : []),
     // Agent Management — READ-ONLY monitoring of the Merchant-portal Agent Module. Same dropdown
     // treatment (and the same orange agent accent) the Merchant portal's Management menu uses.
     // Demo-gated exactly like that menu and like the backend routes, which are only mounted when
@@ -127,6 +128,7 @@ export const PAGE_TITLES: Record<string, string> = {
   'admin-reports': 'Reports',
   'admin-transactions': 'All Transactions',
   'admin-accounts': 'Account Management',
+  'admin-secure-dist': 'Secure Bank Distribution',
   'admin-agent-mgmt': 'Agent Management',
   'admin-agent-dashboard': 'Agent Dashboard',
   'admin-agent-txns': 'Agent Transactions',

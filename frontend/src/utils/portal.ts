@@ -1,8 +1,14 @@
 // Which portal this build is. Set at build time via VITE_PORTAL; the same codebase is
 // built once per portal (merchant / admin / superadmin) plus an 'app' chooser landing.
-export type Portal = 'merchant' | 'admin' | 'superadmin' | 'app';
+// 'pay' is the unauthenticated player-facing Secure Payment page build (secure.clari5pay.in).
+export type Portal = 'merchant' | 'admin' | 'superadmin' | 'app' | 'pay';
 
 export const PORTAL: Portal = ((import.meta.env.VITE_PORTAL as Portal) || 'app');
+
+// Secure Payment Links feature (player-facing bank-detail distribution). Off unless the build sets
+// VITE_SECURE_LINKS=true, mirroring the backend's SECURE_LINKS_ENABLED flag — so Production stays
+// clean until the feature is deliberately turned on (demo first). Gates the Merchant/Admin nav.
+export const SECURE_LINKS_ENABLED = import.meta.env.VITE_SECURE_LINKS === 'true';
 
 // True for a Demo/UAT build (VITE_APP_ENV=demo — see Dockerfile). Drives the DemoBanner
 // and the SA-only Demo Tools page; a Production build (unset) never sees either.
@@ -25,6 +31,7 @@ export const PORTAL_NAME: Record<Portal, string> = {
   admin: 'Admin Portal',
   superadmin: 'Super Admin Portal',
   app: 'Clari5Pay',
+  pay: 'Clari5Pay Secure Payment',
 };
 
 // Portal base URLs — overridable at build time (see Dockerfile ARGs) so the same

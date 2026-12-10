@@ -8,6 +8,7 @@ import { IfscField } from '../components/IfscField';
 import { useIfscAutoFill } from '../utils/useIfscAutoFill';
 import { fireConfetti } from '../utils/confetti';
 import TxTable from '../components/TxTable';
+import { SecureLinkSection } from '../components/SecureLink';
 import { TxExportButton } from '../components/TxExport';
 import TxSearchFilters from '../components/TxSearchFilters';
 import { IS_DEMO, SEND_TO_APPROVAL_ENABLED } from '../utils/portal';
@@ -337,7 +338,8 @@ export const MerchantSlipModal: React.FC<{
     && (!SEND_TO_APPROVAL_ENABLED || !!approverId);
   // Slip submission applies to deposits awaiting the merchant's payment proof, or those a
   // Supervisor returned for resubmission (the Data Operator re-uploads the correct slip).
-  const canSubmitSlip = tx.type.startsWith('DEPOSIT') && (tx.status === 'ACCOUNT_SUBMITTED' || tx.status === 'RESUBMITTED');
+  // A Secure Payment Link deposit takes its proof from the player on the hosted page only.
+  const canSubmitSlip = !tx.secureDelivery && tx.type.startsWith('DEPOSIT') && (tx.status === 'ACCOUNT_SUBMITTED' || tx.status === 'RESUBMITTED');
   const adminLabel = tx.type.startsWith('DEPOSIT') ? 'Payment Details from Agent' : 'Payment Receipt from Agent';
 
   const submit = async () => {
@@ -1851,6 +1853,9 @@ export const TransactionDetailsModal: React.FC<{ tx: Transaction; viewerRole?: s
         {d.highRisk && <SlipRow k="High Risk" v="Yes" />}
         <SlipRow k="Created Date & Time" v={created} />
       </DetailSection>
+
+      {/* Bank/UPI deposit delivered by Secure Payment Link: status and the shareable link. */}
+      <SecureLinkSection tx={d} />
 
       <DetailSection title="Merchant Information">
         <SlipRow k="Merchant Name" v={d.merchant} />

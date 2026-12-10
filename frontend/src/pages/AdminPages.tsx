@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { T } from '../utils/theme';
-import { fmt, typeLabel, depositTypeLabel, depositDetailLabel, memberLabel, fileToDataUrl, openDataUrl, formatBytes, COUNTRY_CODES, formatDateTime, formatDateTimeIST, merchantRoleLabel, reviewerRoleCode, nameWithRole, rolesForProfile, ROLE_TYPE_OPTIONS, downloadDataUrl, downloadText, passwordPolicyError, PASSWORD_POLICY_TEXT, formatIndianAmountInput, parseIndianAmount, formatIstParts, formatDateTimeExport, isCdmDeposit, CARD_TXN_TYPES, usesAccountDetailsImage } from '../utils/helpers';
+import { shownSecureStatus, fmt, typeLabel, depositTypeLabel, depositDetailLabel, memberLabel, fileToDataUrl, openDataUrl, formatBytes, COUNTRY_CODES, formatDateTime, formatDateTimeIST, merchantRoleLabel, reviewerRoleCode, nameWithRole, rolesForProfile, ROLE_TYPE_OPTIONS, downloadDataUrl, downloadText, passwordPolicyError, PASSWORD_POLICY_TEXT, formatIndianAmountInput, parseIndianAmount, formatIstParts, formatDateTimeExport, isCdmDeposit, CARD_TXN_TYPES, usesAccountDetailsImage } from '../utils/helpers';
 import { accountToPng } from '../utils/image';
 import { Card, StatCard, Btn, Input, Sel, RiskBadge, Badge, MiniBar, StatusChart, LoadingScreen, ReasonModal, Modal, BankNamesDatalist, Pager } from '../components/UI';
 import { Icon, isIconName } from '../components/Icon';
@@ -9,6 +9,7 @@ import { IfscField } from '../components/IfscField';
 import { BankLogo, bankLogoIcon } from '../components/BankLogo';
 import { useIfscAutoFill } from '../utils/useIfscAutoFill';
 import TxTable from '../components/TxTable';
+import { AdminSecureLinkPanel, SecureStatusChip } from '../components/SecureLink';
 import { TxExportButton, exportTransactionsPdf } from '../components/TxExport';
 import TxSearchFilters from '../components/TxSearchFilters';
 import { exportTransactionsXlsx, downloadXlsx } from '../utils/xlsx';
@@ -17,8 +18,8 @@ import { AgentLedgerReport } from './ReportsPage';
 import { useAuth } from '../context/AuthContext';
 import { usePoll, PRESENCE_POLL_MS, useActivitySignal } from '../utils/usePoll';
 import { usePresenceStream } from '../utils/sse';
-import { transactionAPI, userAPI, accountAPI, adminUpiAPI, systemLogAPI, auditLogAPI, newsAPI, whatsappAPI, telegramAPI, demoAPI, activeUsersAPI, fetchAllPages } from '../services/api';
-import type { TxQuery, TxPagedQuery, WhatsappSettings, WhatsappStats, TelegramStatus } from '../services/api';
+import { transactionAPI, userAPI, accountAPI, adminUpiAPI, systemLogAPI, auditLogAPI, newsAPI, whatsappAPI, telegramAPI, demoAPI, activeUsersAPI, fetchAllPages, securePaymentsAPI } from '../services/api';
+import type { TxQuery, TxPagedQuery, WhatsappSettings, WhatsappStats, TelegramStatus, SecureLinkAdminRow, SecureActivity, SecureLinkRecord } from '../services/api';
 import type { SystemLogEntry, AuditLogEntry, NewsPost, GlobalStatusCounts, MerchantAnalyticsRow } from '../types';
 import { useToast } from '../context/ToastContext';
 import type { Transaction, User, Account, AccountBalance, AccountDetailsImage, AccountUsers, AccountUser, MerchantBalance, MerchantStats, GlobalSummary, AdminUpi, ActiveUsersData, ReportRow } from '../types';
@@ -66,6 +67,27 @@ const RequestModal: React.FC<{
   // only an image, so the deposit is credited on one thing: this Admin confirming the actual bank
   // credit in the account they assigned. The panel below records that; the server enforces it.
   const isCdm = isCdmDeposit(tx);
+  // Secure Payment Link: Bank/UPI deposits only. The record is Admin-only and carries the link
+  // state, the receiving account and the player's UTR and screenshots.
+  const secureCandidate = isDeposit && !isCardDeposit && !isCdm;
+  const [secureRec, setSecureRec] = useState<SecureLinkRecord | null>(null);
+  const [showReissue, setShowReissue] = useState(false);
+  useEffect(() => {
+    if (!secureCandidate) { setSecureRec(null); return; }
+    transactionAPI.secureLink(tx.id).then(setSecureRec).catch(() => setSecureRec(null));
+  }, [secureCandidate, tx.id, tx.status]);
+  const isSecure = !!(tx.secureDelivery || secureRec?.secureDelivery);
+  // Whether sending an account from this screen will produce a secure link.
+  const sendsLink = isSecure || !!(secureRec?.eligible && secureRec.enabled);
+  const revokeLink = async (reason: string) => {
+    setSaving(true);
+    try {
+      await transactionAPI.revokeSecureLink(tx.id, reason);
+      setSecureRec(await transactionAPI.secureLink(tx.id));
+      showToast(`${tx.ref} — secure link revoked`);
+    } catch (e: any) { showToast(e?.response?.data?.detail || 'Failed to revoke the link', 'error'); }
+    finally { setSaving(false); }
+  };
   // Withdrawal payout mode drives what proof the agent must capture (Crypto → Hash; Cash → image only).
   const payoutMode = (tx.payoutMode || 'BANK').toUpperCase();
   const isCryptoPayout = payoutMode === 'CRYPTO';
@@ -110,7 +132,8 @@ const RequestModal: React.FC<{
   // own step and is excluded from the account picker. Every later step is shared, so the
   // reviewer-approved (SLIP_SUBMITTED) hop below covers Card exactly like any other deposit.
   const cardLinkStep = canAct && isCardDeposit && tx.status === 'ACCOUNT_REQUESTED';
-  const chooseStep = canAct && isDeposit && !isCardDeposit && tx.status === 'ACCOUNT_REQUESTED'; // pick account → auto PNG
+  // Reissuing a secure link is this same account send, repeated.
+  const chooseStep = canAct && isDeposit && !isCardDeposit && (tx.status === 'ACCOUNT_REQUESTED' || showReissue); // pick account → auto PNG
   const depositDoneStep = canAct && isDeposit && tx.status === 'SLIP_SUBMITTED'; // review slip → Deposited
   const payStep = canAct && !isDeposit && (tx.status === 'SLIP_SUBMITTED' || tx.status === 'ACCOUNT_REQUESTED'); // pay merchant → upload receipt → Completed
   const active = ['ACCOUNT_REQUESTED', 'ACCOUNT_SUBMITTED', 'SLIP_SUBMITTED'].includes(tx.status);
@@ -229,7 +252,8 @@ const RequestModal: React.FC<{
         ].join('\n');
         await transactionAPI.submitAccount(tx.id, { adminProof: png, adminBankDetails: summary, adminRef: acc!.referenceNumber });
       }
-      showToast(imageOnly ? `${tx.ref} — account assigned` : `${tx.ref} — account details sent`);
+      showToast(sendsLink ? `${tx.ref} — secure payment link ready`
+        : imageOnly ? `${tx.ref} — account assigned` : `${tx.ref} — account details sent`);
       onDone?.(); onClose();
     } catch { showToast('Failed to send account', 'error'); }
     finally { setSaving(false); }
@@ -259,7 +283,7 @@ const RequestModal: React.FC<{
     setSaving(true);
     try {
       await transactionAPI.submitAccount(tx.id, { adminUpiId: u.upiId, adminRef: u.accountRef || undefined });
-      showToast(`${tx.ref} — UPI sent`);
+      showToast(sendsLink ? `${tx.ref} — secure payment link ready` : `${tx.ref} — UPI sent`);
       onDone?.(); onClose();
     } catch { showToast('Failed to send UPI', 'error'); }
     finally { setSaving(false); }
@@ -285,6 +309,7 @@ const RequestModal: React.FC<{
           <Row k="Type" v={typeLabel(tx.type)} />
           <Row k="Amount" v={fmt(tx.amount)} />
           <Row k="Status" v={<Badge status={tx.status} type={tx.type} viewerRole="ADMIN" approverRole={tx.approverRole} depositType={tx.depositType} />} />
+          {shownSecureStatus(tx) && <Row k="Secure Link" v={<SecureStatusChip status={secureRec?.status || shownSecureStatus(tx)!} />} />}
           {(tx.memberId || tx.member) && <Row k="Membership - Member" v={memberLabel(tx.memberId, tx.member)} />}
           {/* Request Details — merchant + member context the Admin verifies before acting.
               Shown for both Deposits and Withdrawals so the two request types carry the same
@@ -453,6 +478,12 @@ const RequestModal: React.FC<{
             <Btn variant="secondary" onClick={onClose}>Cancel</Btn>
           </div>
         </div>
+      )}
+
+      {isDeposit && isSecure && secureRec?.secureDelivery && (
+        <AdminSecureLinkPanel record={secureRec} canAct={canAct} busy={saving} onRevoke={revokeLink}
+          renderProofs={urls => <ProofGallery srcs={urls} />}
+          onReissue={tx.status === 'ACCOUNT_SUBMITTED' && !showReissue ? () => setShowReissue(true) : undefined} />
       )}
 
       {chooseStep && (
@@ -3179,6 +3210,127 @@ export const DemoToolsPage: React.FC = () => {
           </div>
         </Modal>
       )}
+    </div>
+  );
+};
+
+// ─── Secure Bank Distribution (Admin monitor) ────────────────────────────────
+// Read-only oversight of every secure payment link: state, openings, device, expiry, revocation,
+// proof submission and the player access timeline. Assigning, reissuing, revoking and verifying all
+// happen on the ordinary deposit screen — nothing here changes anything.
+const SbdDetail: React.FC<{ row: SecureLinkAdminRow; onClose: () => void }> = ({ row, onClose }) => {
+  const [activity, setActivity] = useState<SecureActivity[] | null>(null);
+  useEffect(() => {
+    securePaymentsAPI.adminActivity(row.id).then(setActivity).catch(() => setActivity([]));
+  }, [row.id]);
+  const device = (activity || []).find(e => e.success && e.device?.browser)?.device;
+  const when = (v?: string | null) => (v ? formatDateTime(v) : '—');
+
+  return (
+    <Modal title={`Secure Payment Link — ${row.ref || ''}`} onClose={onClose} wide>
+      <div style={{ display: 'grid', gap: 18 }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(160px,1fr))', gap: 10 }}>
+          {([['Reference', row.ref], ['Merchant', row.merchantName], ['Player', row.playerReference],
+            ['Amount', fmt(row.amount)], ['Method', row.paymentMethod],
+            ['Link Status', <SecureStatusChip status={row.status} />],
+            ['Replaced By Newer Link', row.superseded ? 'Yes' : 'No'],
+            ['Openings', `${row.openingCount}/${row.maxOpenings}`],
+            ['Created', when(row.createdAt)], ['Expires', when(row.expiresAt)],
+            ['First Access', when(row.firstAccessAt)], ['Last Access', when(row.lastAccessAt)],
+            ['Device Bound', row.deviceBound ? 'Yes' : 'No'],
+            ['Device', device ? [device.browser, device.os, device.device].filter(Boolean).join(' · ') : '—'],
+            ['Proof Submitted', row.proofSubmitted ? when(row.proofSubmittedAt) : 'No'],
+            ['Revoked', row.revokedAt ? [when(row.revokedAt), row.revokedBy, row.revokeReason].filter(Boolean).join(' · ') : 'No'],
+          ] as [string, React.ReactNode][]).map(([k, v]) => (
+            <div key={k}>
+              <div style={{ fontSize: 11, color: T.textMuted, textTransform: 'uppercase' }}>{k}</div>
+              <div style={{ fontWeight: 700, fontSize: 13, wordBreak: 'break-word' }}>{v || '—'}</div>
+            </div>
+          ))}
+        </div>
+
+        <div>
+          <div style={{ fontSize: 12, fontWeight: 700, color: T.textMuted, marginBottom: 8 }}>PLAYER ACCESS TIMELINE</div>
+          {activity === null ? <LoadingScreen label="Loading…" /> : (
+            <div style={{ display: 'grid', gap: 6 }}>
+              {activity.length === 0 ? <span style={{ color: T.textMuted, fontSize: 13 }}>No events yet.</span> :
+                activity.map((e) => (
+                  <div key={e.id} style={{ display: 'flex', gap: 10, fontSize: 13, alignItems: 'baseline', flexWrap: 'wrap' }}>
+                    <span style={{ color: T.textMuted, minWidth: 150 }}>{when(e.at)}</span>
+                    <span style={{ fontWeight: 600, color: e.success ? T.textMain : T.danger }}>{e.label}</span>
+                    <span style={{ color: T.textMuted }}>
+                      {e.openingNumber ? `(opening ${e.openingNumber})` : ''} {e.device?.browser ? `· ${e.device.browser}` : ''} {e.ip ? `· ${e.ip}` : ''} {e.detail ? `· ${e.detail}` : ''}
+                    </span>
+                  </div>
+                ))}
+            </div>
+          )}
+        </div>
+
+        <p style={{ fontSize: 12, color: T.textMuted, margin: 0, borderTop: `1px solid ${T.border}`, paddingTop: 12 }}>
+          This view is read-only. Revoke, reissue, approve or reject from deposit {row.ref} in All Transactions.
+        </p>
+      </div>
+    </Modal>
+  );
+};
+
+export const SecureBankDistributionPage: React.FC = () => {
+  const [rows, setRows] = useState<SecureLinkAdminRow[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [openId, setOpenId] = useState<number | null>(null);
+
+  const reload = useCallback(async () => {
+    try { setRows(await securePaymentsAPI.adminList()); } catch { /* ignore */ } finally { setLoading(false); }
+  }, []);
+  useEffect(() => { reload(); }, [reload]);
+  usePoll(() => { if (openId === null) reload(); });
+  const open = rows.find(r => r.id === openId) || null;
+
+  return (
+    <div style={{ display: 'grid', gap: 18 }}>
+      <Card style={{ padding: 0, overflow: 'hidden' }}>
+        <div style={{ padding: '16px 18px', borderBottom: `1px solid ${T.border}` }}>
+          <h3 style={{ fontSize: 15 }}>Secure Bank Distribution</h3>
+          <p style={{ color: T.textMuted, fontSize: 12, marginTop: 2 }}>
+            Read-only monitor of secure payment links and player access.
+          </p>
+        </div>
+        {loading ? <LoadingScreen label="Loading links…" /> : rows.length === 0 ? (
+          <div style={{ padding: 40, textAlign: 'center', color: T.textMuted }}>No secure payment links yet.</div>
+        ) : (
+          <div style={{ overflowX: 'auto' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
+              <thead>
+                <tr style={{ textAlign: 'left', color: T.textMuted }}>
+                  {['Reference', 'Merchant', 'Player', 'Amount', 'Created', 'Expires', 'Openings', 'Proof', 'Status', ''].map((h, i) => (
+                    <th key={i} style={{ padding: '10px 14px', fontWeight: 600, whiteSpace: 'nowrap' }}>{h}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((r) => (
+                  <tr key={r.id} style={{ borderTop: `1px solid ${T.border}` }}>
+                    <td style={{ padding: '10px 14px', fontWeight: 700 }}>{r.ref || '—'}</td>
+                    <td style={{ padding: '10px 14px' }}>{r.merchantName || '—'}</td>
+                    <td style={{ padding: '10px 14px' }}>{r.playerReference}</td>
+                    <td style={{ padding: '10px 14px' }}>{fmt(r.amount)}</td>
+                    <td style={{ padding: '10px 14px', whiteSpace: 'nowrap' }}>{r.createdAt ? formatDateTime(r.createdAt) : '—'}</td>
+                    <td style={{ padding: '10px 14px', whiteSpace: 'nowrap' }}>{r.expiresAt ? formatDateTime(r.expiresAt) : '—'}</td>
+                    <td style={{ padding: '10px 14px' }}>{r.openingCount}/{r.maxOpenings}</td>
+                    <td style={{ padding: '10px 14px' }}>{r.proofSubmitted ? 'Yes' : 'No'}</td>
+                    <td style={{ padding: '10px 14px' }}><SecureStatusChip status={r.status} /></td>
+                    <td style={{ padding: '10px 14px' }}>
+                      <Btn size="sm" variant="ghost" onClick={() => setOpenId(r.id)}>View</Btn>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Card>
+      {open && <SbdDetail row={open} onClose={() => setOpenId(null)} />}
     </div>
   );
 };

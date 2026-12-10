@@ -42,6 +42,8 @@ _NEW_COLUMNS = [
     ("transactions", "admin_upi_id", "VARCHAR(64)"),
     # CARD deposits: the payment gateway link the Admin submits (Link Requested → Link Submitted).
     ("transactions", "payment_link", "VARCHAR(512)"),
+    # Secure Payment Link delivery marker. NULL on every existing row, so nothing changes for them.
+    ("transactions", "secure_delivery_at", "TIMESTAMP"),
     ("transactions", "utr", "VARCHAR(64)"),
     ("transactions", "notes", "TEXT"),
     ("transactions", "risk_analysis", "BOOLEAN DEFAULT FALSE NOT NULL"),

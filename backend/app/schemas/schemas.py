@@ -550,3 +550,20 @@ class AgentAssignmentCreate(BaseModel):
     agentId: int                                   # AgentMaster.id
     agentAccountId: int                            # AgentAccount.id (must belong to the agent)
     paymentMethod: Optional[str] = None            # account type BANK|UPI|QR|CRYPTO (cross-checked)
+
+
+# ─── Secure Payment Links (player-facing bank-detail distribution) ─────────────────────────
+class SecureToken(BaseModel):
+    """The player's bearer token — always in the request body, never in a URL."""
+    token: str
+
+
+class SecureProofSubmit(SecureToken):
+    """Player submits a UTR + payment screenshot from the hosted page."""
+    utr: str
+    proof: Optional[str] = None
+    proofs: Optional[list[str]] = None             # screenshot(s) as data URLs — type/size validated
+
+
+class SecureRevoke(BaseModel):
+    reason: Optional[str] = None

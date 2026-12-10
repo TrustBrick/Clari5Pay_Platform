@@ -144,6 +144,13 @@ export interface Transaction {
   date: string;
   time: string;
   depositType?: string;
+  // Bank/UPI deposits delivered by Secure Payment Link only (absent on every other row).
+  // ACTIVE | PROOF_SUBMITTED | EXPIRED | REVOKED | COMPLETED | REJECTED | NO_LINK. `secureLink`
+  // is sent only to Admins and the user who raised the deposit, and only while it is usable.
+  secureDelivery?: boolean;
+  secureStatus?: string | null;
+  secureLink?: string | null;
+  secureExpiresAt?: string | null;
   member?: string;
   memberId?: string;
   senderUpiId?: string | null;

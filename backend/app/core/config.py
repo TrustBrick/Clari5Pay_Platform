@@ -55,6 +55,36 @@ class Settings(BaseSettings):
     # without a code change. Does NOT affect the Agent module (separately demo-gated).
     SEND_TO_APPROVAL_ENABLED: bool = True
 
+    # ── Secure Payment Links (player-facing bank-detail distribution) ──
+    # A merchant raises a deposit and gets back only a Clari5Pay-hosted link; the PLAYER opens it
+    # on a Clari5Pay domain, is shown the receiving bank details (device-bound, max N openings,
+    # TTL-minute validity), submits a UTR + screenshot, and an Admin manually verifies. The
+    # merchant never sees bank details, proof images or tokens. OFF by default so deploying this
+    # code changes NOTHING until an operator opts in. When disabled the create + player endpoints
+    # return a clean 404 and the portal nav items hide.
+    SECURE_LINKS_ENABLED: bool = False
+    # Public base URL the player link is built on, e.g. "https://secure.clari5pay.in". When empty
+    # the link is returned as a relative "/pay#{token}" path (useful in local/dev).
+    SECURE_LINK_BASE_URL: str = ""
+    SECURE_LINK_TTL_MINUTES: int = 15          # link validity from creation
+    SECURE_LINK_MAX_OPENINGS: int = 3          # successful payment-page accesses before block
+    # Refresh-debounce: a re-activation from the SAME bound device within this many seconds is a
+    # page refresh, not a new opening, so it does not consume the opening limit.
+    SECURE_LINK_REFRESH_GRACE_SECONDS: int = 45
+    # Set the device-binding / CSRF cookies with the Secure flag (HTTPS-only). Keep true in every
+    # real deployment; a local HTTP dev box may set it false so the cookie is accepted over http.
+    SECURE_COOKIE_SECURE: bool = True
+    # Authenticated-encryption key (Fernet — urlsafe-base64, 32 bytes) that seals the RECOVERABLE
+    # link token stored on the session so an authorized merchant/Admin can re-copy the payment URL.
+    # The SHA-256 token_hash remains the authoritative lookup key; this key only protects the
+    # recoverable copy AT REST. Kept OUT of PostgreSQL and supplied via the environment exactly like
+    # SECRET_KEY / DB_PASSWORD. Empty -> tokens are stored as before (plaintext) so local dev and the
+    # test suite work with no key; a real deployment that turns SECURE_LINKS_ENABLED on MUST set it
+    # (enforced in validate_secure_links_config below). Never returned by any API.
+    # Generate one with:
+    #   python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+    SECURE_LINK_ENC_KEY: str = ""
+
     # ── Login / password-reset OTP ──
     OTP_EXPIRE_MINUTES: int = 15
     # SMTP — when SMTP_HOST is set, OTPs are emailed for real (production).
@@ -175,6 +205,11 @@ class Settings(BaseSettings):
         return self.ENVIRONMENT == "demo"
 
     @property
+    def secure_links_enabled(self) -> bool:
+        """Secure Payment Links feature is turned on for this stack."""
+        return bool(self.SECURE_LINKS_ENABLED)
+
+    @property
     def kyc_configured(self) -> bool:
         """Melento.ai credentials present → Aadhaar/PAN/Passport/OCR can call the provider."""
         return bool(self.MELENTO_API_ID and self.MELENTO_API_KEY)
@@ -197,3 +232,44 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+
+# ── Secure Payment Links hardening (feature-scoped) ─────────────────────────────────────────
+# Validated at STARTUP (see main.py's lifespan), not at import, so importing this module — as the
+# test suite does with the default (disabled) values — never fails. Deliberately scoped to ONLY
+# the secure-links fields: this does not touch SECRET_KEY / JWT configuration, which is a separate
+# concern this release does not change.
+
+
+class InsecureConfigurationError(RuntimeError):
+    """Raised at startup when Secure Payment Links is enabled but misconfigured.
+
+    The message always names WHAT is wrong and HOW to fix it, and never contains a secret value.
+    """
+
+
+def validate_secure_links_config(s: "Settings" = settings) -> None:
+    """Fail fast if Secure Payment Links is enabled without a valid encryption key / base URL."""
+    if not s.secure_links_enabled:
+        return
+    from cryptography.fernet import Fernet
+
+    try:
+        Fernet((s.SECURE_LINK_ENC_KEY or "").strip().encode("utf-8"))
+    except (ValueError, TypeError):
+        # `from None`: the underlying error must not travel with a message about a secret.
+        raise InsecureConfigurationError(
+            "SECURE_LINKS_ENABLED is true but SECURE_LINK_ENC_KEY is not a valid Fernet key. It "
+            "must be 32 url-safe base64-encoded bytes, as produced by Fernet.generate_key()."
+        ) from None
+    base_url = (s.SECURE_LINK_BASE_URL or "").strip()
+    if not base_url:
+        raise InsecureConfigurationError(
+            "SECURE_LINKS_ENABLED is true but SECURE_LINK_BASE_URL is not set. Set it to the "
+            "origin of the player portal (e.g. https://secure.example.com) so payment links can "
+            "be shared."
+        )
+    if not base_url.startswith("https://") and s.ENVIRONMENT == "production":
+        raise InsecureConfigurationError(
+            "SECURE_LINK_BASE_URL must use HTTPS in the 'production' environment."
+        )
