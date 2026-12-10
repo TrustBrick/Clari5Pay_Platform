@@ -1,10 +1,11 @@
 import random
 from datetime import datetime, timedelta
-from fastapi import APIRouter, Depends, HTTPException, status, Request
+from fastapi import APIRouter, Depends, HTTPException, status, Request, Response
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update
 from app.db.session import get_db
+from app.core import merchant_device
 from app.core.config import settings
 from app.models.models import User, LoginOtp, UserRole, AppSetting, Notification
 from app.core.security import (
@@ -71,6 +72,31 @@ async def _set_otp_enabled(db: AsyncSession, enabled: bool) -> None:
 
 def _client_ip(request: Request):
     return request.client.host if request and request.client else None
+
+
+async def _register_merchant_device(
+    db: AsyncSession, request: Request, response: Response, user: User,
+) -> None:
+    """Mark this browser as a Merchant/Admin/Super Admin device at the moment authentication
+    completes. Every role that can reach this helper is in scope for exclusion — Support agents
+    use a separate direct-login path (see login() below) and never call this.
+
+    This is the immediate path, for a fresh login. Every OTHER already-authenticated request also
+    passes through app.core.deps.get_current_user, which registers a device lazily on its first
+    request if this path was somehow missed — see that module for the "existing session" case.
+    """
+    if not settings.secure_links_enabled:
+        return
+    result = await merchant_device.register(
+        db, existing_marker=request.cookies.get(merchant_device.COOKIE_NAME), user_id=user.id,
+    )
+    if result.issued_marker:
+        response.set_cookie(
+            key=merchant_device.COOKIE_NAME, value=result.issued_marker,
+            max_age=settings.MERCHANT_DEVICE_COOKIE_DAYS * 86400, path="/",
+            domain=(settings.MERCHANT_DEVICE_COOKIE_DOMAIN or None),
+            httponly=True, secure=settings.SECURE_COOKIE_SECURE, samesite="strict",
+        )
 
 
 async def _issue_otp(db: AsyncSession, user: User, ip=None, purpose: str = "login") -> dict:
@@ -268,6 +294,7 @@ async def otp_status(db: AsyncSession = Depends(get_db)):
 @router.post("/logout-all")
 async def logout_all(
     request: Request,
+    response: Response,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -288,6 +315,7 @@ async def logout_all(
     await record_audit(db, "LOGOUT_ALL", actor=current_user, entity_type="user",
                        entity_id=current_user.id, ip=_client_ip(request))
     await presence.start_session(db, current_user, _client_ip(request), request.headers.get("user-agent"))
+    await _register_merchant_device(db, request, response, current_user)
     return {"status": "ok", "access_token": _issue_session_token(current_user), "token_type": "bearer"}
 
 
@@ -342,6 +370,7 @@ async def logout(
 async def verify_otp(
     data: OtpVerifyRequest,
     request: Request,
+    response: Response,
     db: AsyncSession = Depends(get_db),
 ):
     """Step 2: validate the OTP, then create the session (access token)."""
@@ -390,6 +419,9 @@ async def verify_otp(
     await log_event(db, "LOGIN", f"{user.name} ({user.role.value}) signed in", actor=user)
     user.last_login_at = datetime.utcnow()
     await presence.start_session(db, user, ip, request.headers.get("user-agent"))
+    # Every role that completes OTP verification is MERCHANT/ADMIN/SUPER_ADMIN — Support agents
+    # authenticate via the direct-login branch in login() below, which never reaches here.
+    await _register_merchant_device(db, request, response, user)
     return {
         "access_token": token,
         "token_type": "bearer",

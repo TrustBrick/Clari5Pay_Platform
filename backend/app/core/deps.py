@@ -1,17 +1,54 @@
-from fastapi import Depends, HTTPException, status
+import logging
+
+from fastapi import Depends, HTTPException, Request, Response, status
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
+from app.core import merchant_device as mdev
+from app.core.config import settings
 from app.core.security import decode_token, token_version_matches
 from app.db.session import get_db
 from app.models.models import User, UserRole
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login")
 
+logger = logging.getLogger(__name__)
+
+# Roles the Merchant Device Exclusion feature cares about. Support agents have their own, separate
+# access surface and are not part of the deposit/secure-link workflow, so they are left alone.
+_DEVICE_EXCLUSION_ROLES = (UserRole.MERCHANT, UserRole.ADMIN, UserRole.SUPER_ADMIN)
+
+
+async def _ensure_merchant_device_registered(
+    db: AsyncSession, request: Request, response: Response, user: User,
+) -> None:
+    """Fallback registration path for sessions that authenticated before this feature existed, or
+    whose browser's marker cookie was otherwise never set — covers every already-logged-in merchant
+    /admin on their very next ordinary request, with no new login and no forced logout.
+
+    Cheap in the common case: once the marker cookie is present, this does nothing at all (no DB
+    read, no write) on every subsequent request from that browser. Registration failing must never
+    break authentication, so any error here is logged and swallowed — this is intentionally
+    fail-OPEN (worst case: the device registers a little later), unlike the player-side exclusion
+    check in app/services/secure_payments.py, which fails CLOSED.
+    """
+    if request.cookies.get(mdev.COOKIE_NAME):
+        return
+    result = await mdev.register(db, existing_marker=None, user_id=user.id)
+    if result.issued_marker:
+        response.set_cookie(
+            key=mdev.COOKIE_NAME, value=result.issued_marker,
+            max_age=settings.MERCHANT_DEVICE_COOKIE_DAYS * 86400, path="/",
+            domain=(settings.MERCHANT_DEVICE_COOKIE_DOMAIN or None),
+            httponly=True, secure=settings.SECURE_COOKIE_SECURE, samesite="strict",
+        )
+
 
 async def get_current_user(
     token: str = Depends(oauth2_scheme),
     db: AsyncSession = Depends(get_db),
+    request: Request = None,
+    response: Response = None,
 ) -> User:
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -36,6 +73,17 @@ async def get_current_user(
     # code path and performs the same check — both must stay in step.
     if not token_version_matches(payload, user):
         raise credentials_exception
+
+    # `request`/`response` are FastAPI's special injected types: every normal `Depends(get_current_
+    # user)` call site receives real objects for them regardless of this default, so this only runs
+    # when they are genuinely unavailable (the one manual, non-DI call in transactions.py's
+    # _guard_secure_rows, which supplies neither).
+    if settings.secure_links_enabled and request is not None and response is not None \
+            and user.role in _DEVICE_EXCLUSION_ROLES:
+        try:
+            await _ensure_merchant_device_registered(db, request, response, user)
+        except Exception:
+            logger.exception("Merchant device registration failed for user %s", user.id)
     return user
 
 

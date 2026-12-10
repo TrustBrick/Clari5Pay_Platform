@@ -16,10 +16,13 @@ operator opts in (every endpoint 404s when off, so the surface simply does not e
 """
 from __future__ import annotations
 
+from typing import Optional
+
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core import merchant_device as mdev
 from app.core.config import settings
 from app.core.deps import get_current_admin
 from app.core.ratelimit import client_ip, rate_limit
@@ -54,6 +57,14 @@ def _no_store(resp: Response) -> None:
     resp.headers["Pragma"] = "no-cache"
 
 
+def _merchant_signals(request: Request) -> tuple[Optional[str], Optional[str]]:
+    """The two signals that identify a merchant/admin device making a player-side request: the
+    long-lived registration cookie, and (for a merchant/admin who is still logged in on this same
+    device, even with no cookie) the bearer token of their OWN separate JWT session. Neither is
+    ever logged or echoed back."""
+    return request.cookies.get(mdev.COOKIE_NAME), request.headers.get("authorization")
+
+
 async def _deny(db: AsyncSession, err: svc.SecureLinkError) -> HTTPException:
     """Persist what the refusal recorded (access-log row, Admin alert, expiry) BEFORE the error is
     raised: ``get_db`` rolls the request back on any exception, which would otherwise discard it."""
@@ -73,12 +84,15 @@ def _set_player_cookie(resp: Response, name: str, value: str, *, http_only: bool
     Depends(require_enabled),
     Depends(rate_limit(120, 60, "secure-validate")),
 ])
-async def validate_link(data: SecureToken, response: Response, db: AsyncSession = Depends(get_db)):
+async def validate_link(
+    data: SecureToken, request: Request, response: Response, db: AsyncSession = Depends(get_db),
+):
     """Safe, idempotent state read. Does NOT bind a device or consume an opening (preview/refresh
     safe). No bank details."""
     _no_store(response)
+    marker, auth_header = _merchant_signals(request)
     try:
-        return await svc.validate(db, data.token)
+        return await svc.validate(db, data.token, merchant_marker=marker, auth_header=auth_header)
     except svc.SecureLinkError as err:
         raise await _deny(db, err)
 
@@ -93,11 +107,13 @@ async def activate_link(request: Request, response: Response, db: AsyncSession =
     _no_store(response)
     body = await request.json()
     token = (body or {}).get("token")
+    marker, auth_header = _merchant_signals(request)
     try:
         res = await svc.activate(
             db, raw_token=token, device_cookie=request.cookies.get(DEVICE_COOKIE),
             ip=client_ip(request), user_agent=request.headers.get("user-agent"),
             grace_seconds=settings.SECURE_LINK_REFRESH_GRACE_SECONDS,
+            merchant_marker=marker, auth_header=auth_header,
         )
     except svc.SecureLinkError as err:
         raise await _deny(db, err)
@@ -126,10 +142,12 @@ async def get_details(
     """Return bank details to an activated, device-matched player. `no-store` so they are never
     cached. The device cookie is the real authorization."""
     _no_store(response)
+    marker, auth_header = _merchant_signals(request)
     try:
         return await svc.release_details(
             db, raw_token=data.token, device_cookie=request.cookies.get(DEVICE_COOKIE),
             ip=client_ip(request), user_agent=request.headers.get("user-agent"),
+            merchant_marker=marker, auth_header=auth_header,
         )
     except svc.SecureLinkError as err:
         raise await _deny(db, err)
@@ -146,12 +164,14 @@ async def submit_proof(
     """Player submits UTR + screenshot. Requires the device cookie AND a matching CSRF header."""
     _no_store(response)
     values = [p for p in ((data.proofs or []) + ([data.proof] if data.proof else [])) if p]
+    marker, auth_header = _merchant_signals(request)
     try:
         return await svc.submit_proof(
             db, raw_token=data.token, device_cookie=request.cookies.get(DEVICE_COOKIE),
             csrf_header=request.headers.get(CSRF_HEADER),
             utr=data.utr, proof_values=values,
             ip=client_ip(request), user_agent=request.headers.get("user-agent"),
+            merchant_marker=marker, auth_header=auth_header,
         )
     except svc.SecureLinkError as err:
         raise await _deny(db, err)
