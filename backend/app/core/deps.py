@@ -27,15 +27,21 @@ async def _ensure_merchant_device_registered(
     whose browser's marker cookie was otherwise never set — covers every already-logged-in merchant
     /admin on their very next ordinary request, with no new login and no forced logout.
 
-    Cheap in the common case: once the marker cookie is present, this does nothing at all (no DB
-    read, no write) on every subsequent request from that browser. Registration failing must never
-    break authentication, so any error here is logged and swallowed — this is intentionally
+    Cheap in the common case: once the marker cookie is present AND it matches a row in THIS
+    environment's database, this does nothing at all (no write) on every subsequent request from
+    that browser. The cookie's mere presence is deliberately NOT enough to skip registration — a
+    cookie minted by a different environment (e.g. a browser that also has a Demo-issued marker, if
+    cookie domains were ever misconfigured to overlap) would otherwise silently prevent this
+    environment from ever registering that device, since `mdev.register` would just be skipped.
+    Validating against this environment's own table closes that gap. Registration failing must
+    never break authentication, so any error here is logged and swallowed — this is intentionally
     fail-OPEN (worst case: the device registers a little later), unlike the player-side exclusion
     check in app/services/secure_payments.py, which fails CLOSED.
     """
-    if request.cookies.get(mdev.COOKIE_NAME):
+    existing = request.cookies.get(mdev.COOKIE_NAME)
+    if existing and await mdev.is_registered(db, existing):
         return
-    result = await mdev.register(db, existing_marker=None, user_id=user.id)
+    result = await mdev.register(db, existing_marker=existing, user_id=user.id)
     if result.issued_marker:
         response.set_cookie(
             key=mdev.COOKIE_NAME, value=result.issued_marker,

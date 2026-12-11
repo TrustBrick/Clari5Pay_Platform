@@ -23,10 +23,27 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.models import MerchantDevice
+
+# Namespaces this lock from any other use of the same 64-bit advisory-lock keyspace (Postgres has
+# only one global advisory-lock namespace per database, shared by every feature that uses one).
+_ADVISORY_LOCK_NAMESPACE = 0x6D645F7265670000  # arbitrary, stable, "md_reg" in hex-ish
+
+
+async def _try_lock_registration(db: AsyncSession, user_id: int) -> bool:
+    """Best-effort, non-blocking per-user lock for the duration of this request's transaction
+    (released automatically on commit/rollback — see pg_try_advisory_xact_lock). Only meaningful on
+    Postgres; a no-op (always "acquired") elsewhere, e.g. the sqlite test suite, where this race
+    cannot occur within one connection anyway."""
+    bind = getattr(db, "bind", None)
+    if bind is None or bind.dialect.name != "postgresql":
+        return True
+    key = _ADVISORY_LOCK_NAMESPACE ^ (user_id & 0xFFFFFFFF)
+    row = (await db.execute(text("SELECT pg_try_advisory_xact_lock(:key)"), {"key": key})).scalar()
+    return bool(row)
 
 COOKIE_NAME = "md_reg"
 
@@ -61,6 +78,15 @@ async def register(
     ``last_seen_at`` are refreshed but the marker itself is NEVER rotated, so the exclusion is
     stable across repeat logins (including after a logout) from the same browser. Only when no
     existing row matches is a brand-new marker minted and a new row created.
+
+    Minting is additionally guarded by a non-blocking, per-user Postgres advisory lock. Several
+    truly cookie-less concurrent requests from the SAME freshly-authenticated browser (e.g. a
+    dashboard's parallel page-load calls, each racing the others' Set-Cookie round-trip) cannot be
+    told apart from several different browsers by the server — there is no way to deduplicate that
+    with certainty. What the lock DOES prevent is each of them minting its OWN row: only the request
+    that wins the lock mints and gets a cookie; the rest return as a safe no-op and simply register
+    on their own next request, by which point the browser almost always already holds the winner's
+    cookie. Pure hygiene (fewer orphaned rows) — no change in blocking behavior either way.
     """
     now = now or datetime.utcnow()
     if existing_marker:
@@ -72,6 +98,9 @@ async def register(
             row.user_id = user_id
             row.last_seen_at = now
             return RegisterResult(issued_marker=None)
+
+    if not await _try_lock_registration(db, user_id):
+        return RegisterResult(issued_marker=None)
 
     raw = new_marker()
     db.add(MerchantDevice(

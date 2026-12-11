@@ -107,6 +107,11 @@ app.add_middleware(
         "https://support.win365jackpot.com",
         # Demo/UAT portals (separate EC2 + RDS; harmless to also allow here).
         "https://demo.win365jackpot.com",
+        # Canonical merchant hostname (2026-12-11 subdomain migration, nested under .demo. so the
+        # Merchant Device Exclusion cookie can be scoped to demo only — see MERCHANT_DEVICE_COOKIE_
+        # DOMAIN in config.py). The old demo-merchant.win365jackpot.com entry is kept for backward
+        # compatibility; remove only in a separate, later cleanup.
+        "https://merchant.demo.win365jackpot.com",
         "https://demo-merchant.win365jackpot.com",
         "https://demo-admin.win365jackpot.com",
         "https://demo-sa.win365jackpot.com",

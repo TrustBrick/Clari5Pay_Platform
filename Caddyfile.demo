@@ -22,6 +22,18 @@
 }
 
 # Merchant portal.
+# Canonical hostname (2026-12-11 subdomain migration — see MERCHANT_DEVICE_COOKIE_DOMAIN). The old
+# demo-merchant.win365jackpot.com block below is kept for backward compatibility; remove only in a
+# separate, later cleanup once the new hostname has been confirmed stable.
+merchant.demo.win365jackpot.com {
+	import hardening
+	encode zstd gzip
+	reverse_proxy frontend-merchant:3000 {
+		import realclientip
+	}
+}
+
+# Merchant portal — OLD hostname, kept for backward compatibility during the subdomain migration.
 demo-merchant.win365jackpot.com {
 	import hardening
 	encode zstd gzip
@@ -69,6 +81,17 @@ demo-support.win365jackpot.com {
 # Secure Payment player page (Clari5Pay-hosted). The player opens /pay#{token} here; this origin
 # also proxies /api same-origin (via the container's nginx) so the HttpOnly SameSite=Strict device
 # cookie set on activation is returned on the follow-up details/submit requests.
+# Canonical hostname (2026-12-11 subdomain migration). The old demo-secure.win365jackpot.com block
+# below is kept for backward compatibility; remove only in a separate, later cleanup.
+secure.demo.win365jackpot.com {
+	import hardening
+	encode zstd gzip
+	reverse_proxy frontend-pay:3000 {
+		import realclientip
+	}
+}
+
+# Secure Payment player page — OLD hostname, kept for backward compatibility during the migration.
 demo-secure.win365jackpot.com {
 	import hardening
 	encode zstd gzip
