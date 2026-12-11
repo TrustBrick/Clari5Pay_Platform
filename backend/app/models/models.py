@@ -594,6 +594,32 @@ class SecurePaymentAccess(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
 
 
+class MerchantDeviceFingerprint(Base):
+    """Registered merchant device fingerprints, device profiles and IPs, captured on login.
+
+    Used by the Device Exclusion system to detect when a merchant opens their own secure
+    payment link. Detection tiers:
+      * Same-browser fingerprint match → BLOCK (same browser engine only).
+      * Cross-browser device-profile + IP match → risk signal for Admin review (NOT a block).
+      * IP-only match → risk signal (NOT a block; shared networks are common).
+
+    This is a probabilistic defence-in-depth layer, not a guaranteed physical-device
+    identifier. Browser changes, VPNs and deliberate spoofing can all evade detection.
+    """
+    __tablename__ = "merchant_device_fingerprint"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    merchant_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), index=True, nullable=False)
+    fingerprint_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    device_profile_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    ip_address: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    ip_normalized: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    user_agent: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+    registered_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+
+
 class WhatsAppLog(Base):
     """Delivery log for the WhatsApp notification integration — one row per attempt."""
     __tablename__ = "whatsapp_logs"

@@ -92,6 +92,20 @@ class Settings(BaseSettings):
     # real deployment; a local HTTP dev box may set it false so the cookie is accepted over http.
     SECURE_COOKIE_SECURE: bool = True
 
+    # ── Device Exclusion (merchant self-opening detection) ──
+    # When enabled, player endpoints compare the visitor's browser fingerprint and IP against
+    # registered merchant devices. A same-browser fingerprint match blocks access; cross-browser
+    # device-profile + IP matches and IP-only matches are logged as risk signals for Admin review
+    # but do NOT automatically block. This is a probabilistic defence-in-depth layer, not a
+    # guaranteed physical-device identifier.
+    DEVICE_EXCLUSION_ENABLED: bool = False
+    # Trusted reverse-proxy addresses. Only these may set X-Forwarded-For. In production Caddy
+    # is the edge and overwrites the header; this list adds defence-in-depth. Docker bridge IPs
+    # and loopback are trusted by default.
+    TRUSTED_PROXIES: str = "127.0.0.1,::1,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16"
+    # Fingerprint similarity threshold (0.0–1.0). 1.0 = exact hash match only.
+    DEVICE_EXCLUSION_FP_THRESHOLD: float = 1.0
+
     # ── Rate limits for sensitive / costly endpoints (max requests per 60-second window) ──
     # Per authenticated user (see app/core/ratelimit.rate_limit_user). Env-tunable so a stack can
     # be adjusted without a code change. Defaults sit well ABOVE normal interactive use so genuine
@@ -239,6 +253,11 @@ class Settings(BaseSettings):
     def secure_links_enabled(self) -> bool:
         """Secure Payment Links feature is turned on for this stack."""
         return bool(self.SECURE_LINKS_ENABLED)
+
+    @property
+    def device_exclusion_enabled(self) -> bool:
+        """Device Exclusion is active (requires Secure Links to be on too)."""
+        return bool(self.DEVICE_EXCLUSION_ENABLED and self.SECURE_LINKS_ENABLED)
 
     @property
     def kyc_configured(self) -> bool:

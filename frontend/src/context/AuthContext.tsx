@@ -2,6 +2,7 @@ import React, { createContext, useContext, useState, useCallback } from 'react';
 import type { OtpChallenge, User } from '../types';
 import { authAPI, setAuthToken } from '../services/api';
 import { PORTAL, PORTAL_NAME, ROLE_PORTAL_URL, roleAllowedHere } from '../utils/portal';
+import { generateFingerprintHash, generateDeviceProfileHash } from '../utils/fingerprint';
 
 interface AuthContextType {
   user: User | null;
@@ -40,6 +41,22 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setAuthToken(accessToken);
     setUser(u);
     setToken(accessToken);
+    // Register browser fingerprint + device profile for device exclusion (retry once on failure).
+    if (u.role === 'MERCHANT') {
+      Promise.all([generateFingerprintHash(), generateDeviceProfileHash()]).then(async ([fpHash, dpHash]) => {
+        if (!fpHash) {
+          console.warn('[DeviceExclusion] fingerprint generation returned empty');
+          return;
+        }
+        const ok = await authAPI.registerDevice(fpHash, dpHash);
+        if (!ok) {
+          console.warn('[DeviceExclusion] registration failed, retrying in 3s');
+          setTimeout(() => { authAPI.registerDevice(fpHash, dpHash); }, 3000);
+        }
+      }).catch((err) => {
+        console.warn('[DeviceExclusion] fingerprint generation failed:', err);
+      });
+    }
   }, []);
 
   // Step 1: validate credentials. When OTP is ON → returns a challenge (no session yet).

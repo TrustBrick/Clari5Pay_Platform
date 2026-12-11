@@ -24,7 +24,8 @@ from app.schemas.schemas import (
     ForgotPasswordRequest, VerifyResetOtpRequest, ResetPasswordRequest,
 )
 from app.api.routes.system_logs import log_event, record_audit
-from app.services import presence, support_routing
+from app.core.trusted_ip import get_client_ip as trusted_client_ip
+from app.services import device_exclusion, presence, support_routing
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -410,6 +411,9 @@ async def verify_otp(
     await log_event(db, "LOGIN", f"{user.name} ({user.role.value}) signed in", actor=user)
     user.last_login_at = datetime.utcnow()
     await presence.start_session(db, user, ip, request.headers.get("user-agent"))
+    if user.role == UserRole.MERCHANT:
+        await device_exclusion.register_ip(
+            db, merchant=user, ip=trusted_client_ip(request), user_agent=request.headers.get("user-agent"))
     return {
         "access_token": token,
         "token_type": "bearer",
@@ -426,6 +430,51 @@ async def resend_otp(
     """Invalidate the previous OTP and send a fresh one."""
     user = await _user_from_otp_token(data.otpToken, db)
     return await _issue_otp(db, user, _client_ip(request))
+
+
+# ─── Device Fingerprint Registration ──────────────────────────────────────────
+@router.post("/register-device")
+async def register_device(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Accept a browser fingerprint hash from the merchant portal after login.
+
+    The fingerprint is generated client-side from browser/OS signals, hashed, and sent here.
+    Only the hash is stored. This powers the Device Exclusion system that blocks merchants
+    from opening their own secure payment links.
+    """
+    import logging
+    _log = logging.getLogger("clari5pay.device_exclusion")
+    if current_user.role != UserRole.MERCHANT:
+        return {"ok": True}
+    try:
+        body = await request.json()
+    except Exception:
+        _log.warning("register-device: malformed body from merchant_id=%s", current_user.id)
+        raise HTTPException(status_code=400, detail="Invalid request body.")
+    fp_hash = (body.get("fingerprintHash") or "").strip()
+    if not fp_hash:
+        _log.warning("register-device: empty fingerprint from merchant_id=%s", current_user.id)
+        raise HTTPException(status_code=400, detail="Fingerprint hash is required.")
+    if len(fp_hash) != 64:
+        _log.warning("register-device: invalid hash length %d from merchant_id=%s",
+                      len(fp_hash), current_user.id)
+        raise HTTPException(status_code=400, detail="Invalid fingerprint hash format.")
+    dp_hash = (body.get("deviceProfileHash") or "").strip()
+    if dp_hash and len(dp_hash) != 64:
+        _log.warning("register-device: invalid device profile hash length %d from merchant_id=%s",
+                      len(dp_hash), current_user.id)
+        dp_hash = ""
+    ip = trusted_client_ip(request)
+    await device_exclusion.register_device(
+        db, merchant=current_user, fingerprint_hash=fp_hash,
+        device_profile_hash=dp_hash or None,
+        ip=ip, user_agent=request.headers.get("user-agent"))
+    await db.commit()
+    _log.info("register-device: registered fp+dp for merchant_id=%s ip=%s", current_user.id, ip)
+    return {"ok": True}
 
 
 # ─── Forgot Password (Email OTP) ───────────────────────────────────────────────

@@ -29,7 +29,8 @@ from app.schemas.schemas import (
     SecureAccountSelect, SecureLinkCreate, SecureProofSubmit, SecureReplace, SecureRevoke,
     SecureVerify,
 )
-from app.services import secure_payments as svc
+from app.core.trusted_ip import get_client_ip as trusted_client_ip
+from app.services import device_exclusion, secure_payments as svc
 
 router = APIRouter(prefix="/api/secure-payments", tags=["secure-payments"])
 admin_router = APIRouter(prefix="/api/admin/secure-payments", tags=["secure-payments-admin"])
@@ -52,9 +53,63 @@ def _raise(err: svc.SecureLinkError) -> "HTTPException":
     return HTTPException(status_code=err.status_code, detail=err.message)
 
 
+DEVICE_FP_HEADER = "X-Device-Fingerprint"
+DEVICE_DP_HEADER = "X-Device-Profile"
+
+
 def _no_store(resp: Response) -> None:
     resp.headers["Cache-Control"] = "no-store"
     resp.headers["Pragma"] = "no-cache"
+
+
+async def _check_device_exclusion(
+    request: Request, db: AsyncSession, session: SecurePaymentSession, endpoint: str,
+) -> None:
+    """Run the device exclusion check. Blocks with a generic 403 if the visitor's fingerprint
+    matches a registered merchant device. Logs the event regardless of outcome.
+
+    Missing fingerprint + merchant-IP match is an elevated risk signal: logged at WARNING
+    with an urgent admin notification so it cannot be silently bypassed by stripping the header.
+    """
+    fp_hash = request.headers.get(DEVICE_FP_HEADER, "")
+    dp_hash = request.headers.get(DEVICE_DP_HEADER, "")
+    ip = trusted_client_ip(request)
+    result = await device_exclusion.check_visitor(
+        db, fingerprint_hash=fp_hash, ip=ip, session_merchant_id=session.merchant_id,
+        device_profile_hash=dp_hash)
+    if result.blocked:
+        await svc.log_access(
+            db, session, svc.EV_UNAUTH, success=False,
+            ip=ip, user_agent=request.headers.get("user-agent"),
+            detail=f"Device exclusion: {result.reason} (endpoint={endpoint})")
+        await svc.notify_admins(
+            db, f"Merchant device BLOCKED · Deposit {await svc._tx_ref(db, session)} · "
+                f"Player {session.player_reference} · {result.reason}", "⚠️")
+        await db.commit()
+        raise HTTPException(status_code=403, detail="Access denied.")
+    if result.device_profile_match:
+        await svc.log_access(
+            db, session, svc.EV_UNAUTH, success=True,
+            ip=ip, user_agent=request.headers.get("user-agent"),
+            detail=f"Device exclusion ELEVATED: device profile + IP match, different browser (endpoint={endpoint})")
+        await svc.notify_admins(
+            db, f"⚠️ ELEVATED risk · Deposit {await svc._tx_ref(db, session)} · "
+                f"Player {session.player_reference} · Device profile + IP match merchant "
+                f"(cross-browser detection: same hardware + network, different browser)", "⚠️")
+    elif result.ip_match and result.fingerprint_missing:
+        await svc.log_access(
+            db, session, svc.EV_UNAUTH, success=True,
+            ip=ip, user_agent=request.headers.get("user-agent"),
+            detail=f"Device exclusion ELEVATED: IP match + missing fingerprint (endpoint={endpoint})")
+        await svc.notify_admins(
+            db, f"⚠️ ELEVATED risk · Deposit {await svc._tx_ref(db, session)} · "
+                f"Player {session.player_reference} · IP matches merchant, fingerprint MISSING "
+                f"(possible header stripping)", "⚠️")
+    elif result.ip_match:
+        await svc.log_access(
+            db, session, svc.EV_UNAUTH, success=True,
+            ip=ip, user_agent=request.headers.get("user-agent"),
+            detail=f"Device exclusion IP risk signal (endpoint={endpoint})")
 
 
 def _set_player_cookie(resp: Response, name: str, value: str, *, http_only: bool, ttl_minutes: int) -> None:
@@ -126,10 +181,13 @@ async def my_links(
     Depends(require_enabled),
     Depends(rate_limit(120, 60, "secure-validate")),
 ])
-async def validate_link(token: str, response: Response, db: AsyncSession = Depends(get_db)):
+async def validate_link(token: str, request: Request, response: Response, db: AsyncSession = Depends(get_db)):
     """Safe, idempotent state read. Does NOT bind a device or consume an opening (preview/refresh
-    safe). No bank details."""
+    safe). No bank details. Device exclusion check runs here so a blocked merchant sees nothing."""
     _no_store(response)
+    session = await svc.get_by_token(db, token)
+    if session is not None:
+        await _check_device_exclusion(request, db, session, "validate")
     try:
         return await svc.validate(db, token)
     except svc.SecureLinkError as err:
@@ -142,10 +200,14 @@ async def validate_link(token: str, response: Response, db: AsyncSession = Depen
 ])
 async def activate_link(request: Request, response: Response, db: AsyncSession = Depends(get_db)):
     """Open the payment page: binds the device on first open and counts the opening (1..N). The raw
-    token is read from the request BODY (never a query string), so it stays out of logs/referrers."""
+    token is read from the request BODY (never a query string), so it stays out of logs/referrers.
+    Device exclusion check runs BEFORE activation so blocked attempts do not consume openings."""
     _no_store(response)
     body = await request.json()
     token = (body or {}).get("token")
+    session = await svc.get_by_token(db, token)
+    if session is not None:
+        await _check_device_exclusion(request, db, session, "activate")
     try:
         res = await svc.activate(
             db, raw_token=token, device_cookie=request.cookies.get(DEVICE_COOKIE),
@@ -172,9 +234,11 @@ async def activate_link(request: Request, response: Response, db: AsyncSession =
 @router.get("/details", dependencies=[Depends(require_enabled)])
 async def get_details(request: Request, response: Response, token: str, db: AsyncSession = Depends(get_db)):
     """Return bank details to an activated, device-matched player. `no-store` so they are never
-    cached. The token is passed as a query param here but the response body (not the URL) carries
-    the sensitive data; the device cookie is the real authorization."""
+    cached. Device exclusion check runs BEFORE bank details are released."""
     _no_store(response)
+    session = await svc.get_by_token(db, token)
+    if session is not None:
+        await _check_device_exclusion(request, db, session, "details")
     try:
         return await svc.release_details(
             db, raw_token=token, device_cookie=request.cookies.get(DEVICE_COOKIE),
@@ -192,8 +256,11 @@ async def submit_proof(
     data: SecureProofSubmit, request: Request, response: Response, token: str,
     db: AsyncSession = Depends(get_db),
 ):
-    """Player submits UTR + screenshot. Requires the device cookie AND a matching CSRF header."""
+    """Player submits UTR + screenshot. Device exclusion check runs before proof acceptance."""
     _no_store(response)
+    session = await svc.get_by_token(db, token)
+    if session is not None:
+        await _check_device_exclusion(request, db, session, "submit-proof")
     values = [p for p in ((data.proofs or []) + ([data.proof] if data.proof else [])) if p]
     try:
         return await svc.submit_proof(

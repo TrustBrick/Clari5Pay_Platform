@@ -249,6 +249,8 @@ _NEW_COLUMNS = [
     ("agent_master", "deposit_code", "VARCHAR(3)"),
     ("agent_master", "withdrawal_code", "VARCHAR(3)"),
     ("agent_master", "settlement_code", "VARCHAR(3)"),
+    # Device exclusion: browser-independent device profile hash for cross-browser detection.
+    ("merchant_device_fingerprint", "device_profile_hash", "VARCHAR(64)"),
 ]
 
 # ── BI / reporting read-only views ───────────────────────────────────────────
@@ -458,6 +460,11 @@ _NEW_INDEXES = [
     # withdrawal_allocation — the payout allocation journal.
     ("ix_wdalloc_txn_ref",            "withdrawal_allocation", "(transaction_ref)"),
     ("ix_wdalloc_account_created",    "withdrawal_allocation", "(account_ref, created_at DESC)"),
+    # Device exclusion: merchant fingerprint + IP lookups for the player-side check.
+    ("ix_mdf_merchant_fp",            "merchant_device_fingerprint", "(merchant_id, fingerprint_hash)"),
+    ("ix_mdf_fp_hash",                "merchant_device_fingerprint", "(fingerprint_hash)"),
+    ("ix_mdf_ip_normalized",          "merchant_device_fingerprint", "(ip_normalized)"),
+    ("ix_mdf_device_profile",         "merchant_device_fingerprint", "(device_profile_hash)"),
 ]
 
 # New enum values keyed by an existing label that lives in the same enum type

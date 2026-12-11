@@ -102,6 +102,15 @@ export const authAPI = {
         token ? { headers: { Authorization: `Bearer ${token}` } } : undefined);
     } catch { /* best-effort */ }
   },
+  registerDevice: async (fingerprintHash: string, deviceProfileHash?: string): Promise<boolean> => {
+    try {
+      await api.post('/api/auth/register-device', { fingerprintHash, deviceProfileHash: deviceProfileHash || '' });
+      return true;
+    } catch (err) {
+      console.warn('[DeviceExclusion] fingerprint registration failed:', err);
+      return false;
+    }
+  },
 };
 
 // Server-side transaction search/filter params. Keys match the backend query
@@ -1224,23 +1233,57 @@ export interface SecureBankDetails {
   branch: string; accountType: string; csrfToken: string;
 }
 const playerClient = axios.create({ baseURL: BASE_URL, withCredentials: true });
+
+// Lazy-cached fingerprint + device profile hashes for the player page (generated once per page load).
+let _playerFpPromise: Promise<string> | null = null;
+let _playerDpPromise: Promise<string> | null = null;
+async function _playerFp(): Promise<string> {
+  if (!_playerFpPromise) {
+    _playerFpPromise = import('../utils/fingerprint')
+      .then(m => m.generateFingerprintHash())
+      .catch(() => '');
+  }
+  return _playerFpPromise;
+}
+async function _playerDp(): Promise<string> {
+  if (!_playerDpPromise) {
+    _playerDpPromise = import('../utils/fingerprint')
+      .then(m => m.generateDeviceProfileHash())
+      .catch(() => '');
+  }
+  return _playerDpPromise;
+}
+function _exclusionHeaders(fpHash: string, dpHash: string): Record<string, string> {
+  const h: Record<string, string> = {};
+  if (fpHash) h['X-Device-Fingerprint'] = fpHash;
+  if (dpHash) h['X-Device-Profile'] = dpHash;
+  return h;
+}
+
 export const securePaymentsPublicAPI = {
   validate: async (token: string) => {
-    const res = await playerClient.get(`/api/secure-payments/validate/${encodeURIComponent(token)}`);
+    const [fp, dp] = await Promise.all([_playerFp(), _playerDp()]);
+    const res = await playerClient.get(`/api/secure-payments/validate/${encodeURIComponent(token)}`,
+      { headers: _exclusionHeaders(fp, dp) });
     return res.data as { playerReference: string; amount: number; status: string; expiresAt: string;
       openingCount: number; maxOpenings: number; alreadyBound: boolean; proofSubmitted: boolean };
   },
   activate: async (token: string) => {
-    const res = await playerClient.post('/api/secure-payments/activate', { token });
+    const [fp, dp] = await Promise.all([_playerFp(), _playerDp()]);
+    const res = await playerClient.post('/api/secure-payments/activate', { token },
+      { headers: _exclusionHeaders(fp, dp) });
     return res.data as { openingNumber: number; maxOpenings: number; refreshed: boolean; csrfToken: string; status: string };
   },
   details: async (token: string): Promise<SecureBankDetails> => {
-    const res = await playerClient.get('/api/secure-payments/details', { params: { token } });
+    const [fp, dp] = await Promise.all([_playerFp(), _playerDp()]);
+    const res = await playerClient.get('/api/secure-payments/details',
+      { params: { token }, headers: _exclusionHeaders(fp, dp) });
     return res.data as SecureBankDetails;
   },
   submitProof: async (token: string, csrfToken: string, utr: string, proofs: string[]) => {
+    const [fp, dp] = await Promise.all([_playerFp(), _playerDp()]);
     const res = await playerClient.post('/api/secure-payments/submit-proof', { utr, proofs },
-      { params: { token }, headers: { 'X-CSRF-Token': csrfToken } });
+      { params: { token }, headers: { 'X-CSRF-Token': csrfToken, ..._exclusionHeaders(fp, dp) } });
     return res.data as { ok: boolean; status: string };
   },
 };
