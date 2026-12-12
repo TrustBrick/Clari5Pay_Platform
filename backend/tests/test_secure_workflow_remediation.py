@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import os
 from datetime import date
 
@@ -319,7 +320,19 @@ def _big_flat_png(w=7000, h=7000) -> bytes:
     return buf.getvalue()
 
 
+def _mpo_bytes() -> bytes:
+    from PIL import Image
+    base = Image.effect_noise((96, 72), 60).convert("RGB")
+    buf = io.BytesIO()
+    base.save(buf, format="MPO", save_all=True, append_images=[base.resize((96, 72))])
+    return buf.getvalue()
+
+
+_MPO_BYTES = _mpo_bytes()
+
 _BAD_PROOFS = {
+    "truncated_mpo": data_url(_MPO_BYTES[: int(len(_MPO_BYTES) * 0.6)], "image/jpeg"),
+    "mpo_labelled_png": data_url(_MPO_BYTES, "image/png"),
     "png_magic_then_junk": data_url(b"\x89PNG\r\n\x1a\n" + b"this is not image data" * 20, "image/png"),
     "jpeg_magic_then_junk": data_url(b"\xff\xd8\xff\xe0" + b"junk" * 50, "image/jpeg"),
     "text_as_png": data_url(b"just some text, not a picture", "image/png"),
@@ -373,7 +386,8 @@ async def test_p2b_fake_corrupt_or_unsupported_proof_is_refused_and_stores_nothi
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name,proof", [("png", PNG), ("jpeg", JPEG), ("webp", WEBP), ("pdf", PDF_OK)])
+@pytest.mark.parametrize("name,proof", [("png", PNG), ("jpeg", JPEG), ("webp", WEBP), ("pdf", PDF_OK),
+                                        ("mpo", data_url(_MPO_BYTES, "image/jpeg"))])
 async def test_p2b_genuine_files_still_work(env, name, proof):
     req = await _open(env, await _linked(env))
     r = await _page_submit(req, proofs=[proof])

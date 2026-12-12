@@ -8,6 +8,7 @@ cap is the outer backstop; this layer produces the user-facing error and bounds 
 import base64
 import binascii
 import re
+import struct
 
 from fastapi import HTTPException
 
@@ -122,27 +123,50 @@ MAX_PROOF_PIXELS = 40_000_000
 PROOF_DATA_URL = re.compile(r"^data:([\w.+-]+/[\w.+-]+);base64,(.*)$", re.DOTALL | re.IGNORECASE)
 
 
+# Pillow reports some phone-camera JPEGs (a JPEG carrying extra frames) as ``MPO``. They are still
+# ordinary JPEG files, so a declared ``image/jpeg`` may decode as either; every other declared
+# type must decode as exactly itself.
+_MAX_MPO_FRAMES = 8
+_ACCEPTED_DECODED = {"PNG": {"PNG"}, "JPEG": {"JPEG", "MPO"}, "WEBP": {"WEBP"}}
+
+
 def _decode_image_bytes(raw: bytes, expected_format: str) -> None:
-    """Raise ValueError unless ``raw`` fully decodes as an image of ``expected_format``."""
+    """Raise ValueError unless ``raw`` fully decodes as an image of ``expected_format``.
+
+    Deliberately does NOT touch the process-wide warning filters (changing them is not thread-safe
+    and this runs in a threadpool). The pixel bound below is enforced explicitly
+    before any pixel is decoded, and Pillow itself raises ``DecompressionBombError`` for the
+    extreme cases.
+    """
     import io
-    import warnings
 
     from PIL import Image, UnidentifiedImageError
 
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")                     # DecompressionBombWarning -> error
-            probe = Image.open(io.BytesIO(raw))
-            if probe.format != expected_format:
-                raise ValueError("format mismatch")
-            width, height = probe.size
-            if width < 1 or height < 1 or width * height > MAX_PROOF_PIXELS:
-                raise ValueError("bad dimensions")
-            probe.verify()                                     # structural check (cheap)
-            full = Image.open(io.BytesIO(raw))                 # verify() leaves the file unusable
-            full.load()                                        # full pixel decode: catches truncation
-    except (ValueError, UnidentifiedImageError, OSError, SyntaxError, EOFError,
-            Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
+        probe = Image.open(io.BytesIO(raw))
+        if probe.format not in _ACCEPTED_DECODED.get(expected_format, {expected_format}):
+            raise ValueError("format mismatch")
+        width, height = probe.size
+        if width < 1 or height < 1 or width * height > MAX_PROOF_PIXELS:
+            raise ValueError("bad dimensions")
+        if probe.format == "JPEG" and b"MPF\x00" in raw[:131072]:
+            # A multi-picture index that Pillow could not parse (it silently falls back to a plain
+            # JPEG): the file is a corrupt MPO, not an ordinary JPEG.
+            raise ValueError("malformed MPO index")
+        probe.verify()                                         # structural check (cheap)
+        full = Image.open(io.BytesIO(raw))                     # verify() leaves the file unusable
+        full.load()                                            # full pixel decode: catches truncation
+        if full.format == "MPO":
+            frames = getattr(full, "n_frames", 1)
+            if not 1 <= frames <= _MAX_MPO_FRAMES:
+                raise ValueError("bad MPO frame count")
+            for index in range(1, frames):                     # every picture must decode too
+                full.seek(index)
+                if full.size[0] * full.size[1] > MAX_PROOF_PIXELS:
+                    raise ValueError("bad dimensions")
+                full.load()
+    except (ValueError, UnidentifiedImageError, OSError, SyntaxError, EOFError, TypeError,
+            struct.error, Image.DecompressionBombError) as exc:
         raise ValueError("undecodable image") from exc
 
 
