@@ -1286,11 +1286,14 @@ export const securePaymentsAPI = {
 // is sent back on details/submit. NO bearer token is attached (there is no player login).
 export interface SecureBankDetails {
   ref: string; playerReference: string; amount: number;
-  paymentMethod?: string | null; upiId?: string | null; expiresAt?: string | null;
-  bankName: string; accountName: string; accountNumber: string; ifsc: string;
-  branch: string; accountType: string; csrfToken: string;
+  paymentMethod?: string | null; expiresAt?: string | null; csrfToken: string;
+  // Method-specific: the server sends the UPI fields only for a UPI deposit and the bank fields
+  // only for a bank transfer, so every one of these may be absent.
+  upiId?: string | null; accountName?: string | null; bankName?: string | null;
+  accountNumber?: string | null; ifsc?: string | null; branch?: string | null;
 }
-const playerClient = axios.create({ baseURL: BASE_URL, withCredentials: true });
+// 90 s: a phone on a weak connection uploading a photo must fail with a message, never hang.
+const playerClient = axios.create({ baseURL: BASE_URL, withCredentials: true, timeout: 90000 });
 // The bearer token goes in the request BODY only — never in a URL, where servers would log it.
 export const securePaymentsPublicAPI = {
   validate: async (token: string) => {

@@ -107,3 +107,81 @@ def validate_image_content(value: str | None, *, label: str = "image",
                             detail=f"The {label} content does not match its file type. "
                                    f"Upload a genuine JPG, JPEG, PNG or WEBP image.")
     return value, content_type, raw
+
+
+# ── Decoder-backed proof validation (player Secure Payment submissions) ─────────────────────────
+# A payment proof from an UNAUTHENTICATED player is shown to an Admin who decides on money from it,
+# so neither the declared MIME type nor the magic bytes are enough: a file can carry a valid PNG
+# header and still be garbage, truncated or something else. Images are therefore fully DECODED with
+# Pillow, a trusted, widely-audited decoder, and must decode cleanly into the format they claim.
+_DECODER_FORMATS = {
+    "image/png": "PNG", "image/jpeg": "JPEG", "image/jpg": "JPEG", "image/webp": "WEBP",
+}
+# Bounds a decompression bomb: a tiny file that expands to gigabytes of pixels.
+MAX_PROOF_PIXELS = 40_000_000
+PROOF_DATA_URL = re.compile(r"^data:([\w.+-]+/[\w.+-]+);base64,(.*)$", re.DOTALL | re.IGNORECASE)
+
+
+def _decode_image_bytes(raw: bytes, expected_format: str) -> None:
+    """Raise ValueError unless ``raw`` fully decodes as an image of ``expected_format``."""
+    import io
+    import warnings
+
+    from PIL import Image, UnidentifiedImageError
+
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")                     # DecompressionBombWarning -> error
+            probe = Image.open(io.BytesIO(raw))
+            if probe.format != expected_format:
+                raise ValueError("format mismatch")
+            width, height = probe.size
+            if width < 1 or height < 1 or width * height > MAX_PROOF_PIXELS:
+                raise ValueError("bad dimensions")
+            probe.verify()                                     # structural check (cheap)
+            full = Image.open(io.BytesIO(raw))                 # verify() leaves the file unusable
+            full.load()                                        # full pixel decode: catches truncation
+    except (ValueError, UnidentifiedImageError, OSError, SyntaxError, EOFError,
+            Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
+        raise ValueError("undecodable image") from exc
+
+
+def validate_proof_content(value: str | None, *, label: str = "screenshot",
+                           max_bytes: int = MAX_UPLOAD_BYTES) -> str:
+    """Validate ONE player proof by its actual content and return it unchanged.
+
+    Accepts only a base64 data URL (never a plain URL or a ``storage://`` reference, which would
+    otherwise be stored as-is and later presigned) holding a PNG / JPEG / WEBP that fully decodes
+    as that format, or a PDF with a PDF header and end marker. Any other, corrupted, truncated,
+    mislabelled or oversized file raises a 400 with a plain message. CPU-bound: call it off the
+    event loop.
+    """
+    bad = HTTPException(status_code=400, detail=(
+        f"The {label} is not a valid image. Upload a genuine JPG, PNG or WEBP photo, or a PDF."))
+    if not value or not isinstance(value, str):
+        raise HTTPException(status_code=400, detail=f"A payment {label} is required.")
+    m = PROOF_DATA_URL.match(value)
+    if not m:
+        raise bad
+    content_type = m.group(1).lower()
+    if f"data:{content_type}" not in IMAGE_PDF_TYPES:
+        raise HTTPException(status_code=400, detail=f"Unsupported {label} type. "
+                                                    f"{_ALLOWED_MSG[IMAGE_PDF_TYPES]}")
+    if _decoded_len(value) > max_bytes:
+        raise HTTPException(status_code=400, detail=f"The {label} is too large. "
+                                                    f"Maximum size is {max_bytes // (1024 * 1024)} MB.")
+    try:
+        raw = base64.b64decode(m.group(2), validate=True)
+    except (binascii.Error, ValueError):
+        raise bad
+    if not raw or len(raw) > max_bytes:
+        raise bad
+    if content_type == "application/pdf":
+        if not raw.startswith(b"%PDF-") or b"%%EOF" not in raw[-2048:]:
+            raise bad
+        return value
+    try:
+        _decode_image_bytes(raw, _DECODER_FORMATS[content_type])
+    except ValueError:
+        raise bad
+    return value

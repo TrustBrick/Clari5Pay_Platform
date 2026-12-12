@@ -60,12 +60,12 @@ from app.core.deps import get_current_user, get_db
 from app.core.security import create_access_token, new_token_id, TOKEN_ID_CLAIM
 from app.db.session import Base
 from app.models.models import (
-    AccountMaster, AccountType, MerchantDevice, SecurePaymentSession, User, UserRole,
+    AccountMaster, AccountType, AdminUpi, MerchantDevice, SecurePaymentSession, User, UserRole,
 )
 from app.schemas.schemas import AccountSubmitRequest, DepositCreate
 from app.services import secure_payments as securepay
 
-PROOF = "data:image/png;base64,cmVjZWlwdA=="
+from test_secure_payments import PNG as PROOF  # a genuine, decodable image
 
 
 # -- fixtures (mirrors test_secure_payments.py's conventions in this same lineage) --------------
@@ -145,6 +145,8 @@ async def _account(db: AsyncSession, ref: str = "ACC1") -> AccountMaster:
         cdm_daily_limit=100000.0,
     )
     db.add(acc)
+    # A UPI deposit needs a usable UPI ID on the receiving account, or no link is generated.
+    db.add(AdminUpi(label=f"recv-{ref}", upi_id=f"{ref.lower()}.recv@hdfcbank", account_ref=ref, status="ACTIVE"))
     await db.flush()
     return acc
 
@@ -305,7 +307,8 @@ async def test_full_player_happy_path_is_unaffected_by_the_exclusion_check(db, l
     details = await securepay.release_details(
         db, raw_token=raw_token, device_cookie=activation.device_secret,
         ip="1.2.3.4", user_agent="pytest")
-    assert details["accountNumber"] == "ACACC1"
+    # The fixture deposit is UPI: its player view carries no bank-account fields at all.
+    assert details["paymentMethod"] == "UPI" and "accountNumber" not in details
 
     result = await securepay.submit_proof(
         db, raw_token=raw_token, device_cookie=activation.device_secret,

@@ -1,4 +1,7 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from contextlib import asynccontextmanager
@@ -148,6 +151,24 @@ app.include_router(telegram.router)
 # 404s unless SECURE_LINKS_ENABLED=true, so a stack that has not opted in exposes no surface.
 app.include_router(secure_payments.router)
 app.include_router(secure_payments.admin_router)
+
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_error(request: Request, exc: RequestValidationError):
+    """Player-facing Secure Payment endpoints answer a malformed request with ONE plain, safe
+    sentence. FastAPI's default 422 carries ``detail`` as a list of objects that echoes the request
+    ``input`` (the bearer token, a multi-MB screenshot) and that a page rendering ``detail`` as text
+    cannot display. Every other route keeps FastAPI's standard response untouched."""
+    if request.url.path.startswith("/api/secure-payments"):
+        resp = JSONResponse(
+            status_code=422,
+            content={"detail": "The submission was not in the expected format. "
+                               "Please reload the page and try again."})
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+    return await request_validation_exception_handler(request, exc)
+
 
 # Demo/UAT-only admin tools (e.g. POST /api/demo/reset). Not imported/mounted at all
 # unless ENVIRONMENT=demo, so the route is a 404 on Production regardless of auth.

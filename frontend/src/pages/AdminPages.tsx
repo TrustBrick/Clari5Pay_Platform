@@ -111,6 +111,7 @@ const RequestModal: React.FC<{
   const [overrideReason, setOverrideReason] = useState('');
   const [rejectReason, setRejectReason] = useState('');
   const [rejecting, setRejecting] = useState(false);
+  const [confirmDeposit, setConfirmDeposit] = useState(false);
   const [riskConfirm, setRiskConfirm] = useState(false);
   // Proof/receipt images are omitted from list payloads; fetch them when the modal opens.
   const [imgs, setImgs] = useState<{ adminProof?: string | null; adminProofs?: string[] | null; adminBankImage?: string | null; merchantProof?: string | null; merchantProofs?: string[] | null }>({ adminProof: tx.adminProof, adminProofs: tx.adminProofs, adminBankImage: tx.adminBankImage, merchantProof: tx.merchantProof, merchantProofs: tx.merchantProofs });
@@ -465,7 +466,7 @@ const RequestModal: React.FC<{
           <Row k="Receiver" v={tx.merchant} />
           <Row k="Type" v={typeLabel(tx.type)} />
           <Row k="Amount" v={fmt(tx.amount)} />
-          <Row k="Status" v={<Badge status={tx.status} type={tx.type} viewerRole="ADMIN" approverRole={tx.approverRole} depositType={tx.depositType} />} />
+          <Row k="Status" v={<Badge status={tx.status} type={tx.type} viewerRole="ADMIN" approverRole={tx.approverRole} depositType={tx.depositType} secureDelivery={tx.secureDelivery} />} />
           {shownSecureStatus(tx) && <Row k="Secure Link" v={<SecureStatusChip status={secureRec?.status || shownSecureStatus(tx)!} />} />}
           {(tx.memberId || tx.member) && <Row k="Membership - Member" v={memberLabel(tx.memberId, tx.member)} />}
           {/* Request Details — merchant + member context the Admin verifies before acting.
@@ -1008,8 +1009,22 @@ const RequestModal: React.FC<{
             {/* One action. For a CDM deposit the click records the ATM ID and the credit reference
                 and then completes — the server's gate still decides — so the Admin is never left
                 with a dead button and no way to learn what it is waiting for. */}
-            <Btn onClick={()=>complete(false)} disabled={saving}>{saving ? 'Saving...' : <><Icon name="approve" size={14} /> Mark Deposited</>}</Btn>
-            <Btn variant="secondary" onClick={onClose}>Cancel</Btn>
+            {isSecure && confirmDeposit ? (
+              <div style={{ flex:1,background:T.warningBg,border:`1px solid ${T.warning}55`,borderRadius:10,padding:'12px 14px' }}>
+                <p style={{ margin:'0 0 10px',fontSize:12.5,color:T.textMain,lineHeight:1.5 }}>
+                  Mark <b>{tx.ref}</b> as Deposited? This credits <b>{fmt(tx.amount)}</b> to the merchant and cannot be undone.
+                </p>
+                <div style={{ display:'flex',gap:10 }}>
+                  <Btn onClick={()=>complete(false)} disabled={saving}>{saving ? 'Saving...' : <><Icon name="approve" size={14} /> Confirm Mark Deposited</>}</Btn>
+                  <Btn variant="secondary" onClick={()=>setConfirmDeposit(false)} disabled={saving}>Back</Btn>
+                </div>
+              </div>
+            ) : (
+              <>
+                <Btn onClick={()=> isSecure ? setConfirmDeposit(true) : complete(false)} disabled={saving}>{saving ? 'Saving...' : <><Icon name="approve" size={14} /> Mark Deposited</>}</Btn>
+                <Btn variant="secondary" onClick={onClose}>Cancel</Btn>
+              </>
+            )}
           </div>
           <div style={{ display:'flex',gap:10,flexWrap:'wrap',marginTop:12,paddingTop:12,borderTop:`1px dashed ${T.border}` }}>
             {!isSecure && (
@@ -1738,7 +1753,7 @@ export const MerchantAnalyticsPage: React.FC = () => {
                     <td style={{ padding: '9px 14px' }}>{typeLabel(t.type)}</td>
                     <td style={{ padding: '9px 14px', textAlign: 'right', fontWeight: 700 }}>{fmt(t.amount)}</td>
                     <td style={{ padding: '9px 14px', textAlign: 'right', color: T.danger }}>{fmt(feeOf(t))}</td>
-                    <td style={{ padding: '9px 14px' }}><Badge status={t.status} type={t.type} viewerRole="ADMIN" approverRole={t.approverRole} depositType={t.depositType} /></td>
+                    <td style={{ padding: '9px 14px' }}><Badge status={t.status} type={t.type} viewerRole="ADMIN" approverRole={t.approverRole} depositType={t.depositType} secureDelivery={t.secureDelivery} /></td>
                     <td style={{ padding: '9px 14px', whiteSpace: 'nowrap', color: T.textMuted }}>{formatIstParts(t.date, t.time)}</td>
                   </tr>
                 ))}

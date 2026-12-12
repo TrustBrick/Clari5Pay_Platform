@@ -518,7 +518,7 @@ export const MerchantSlipModal: React.FC<{
         <p style={{ fontSize:11,fontWeight:800,color:T.textMuted,textTransform:'uppercase',letterSpacing:'0.05em',marginBottom:8 }}>{adminLabel}</p>
         <div style={{ background:T.canvas,borderRadius:10,padding:12 }}>
           <SlipRow k="Amount" v={fmt(tx.amount)} />
-          <SlipRow k="Status" v={<Badge status={tx.status} type={tx.type} viewerRole="MERCHANT" approverRole={tx.approverRole} depositType={tx.depositType} />} />
+          <SlipRow k="Status" v={<Badge status={tx.status} type={tx.type} viewerRole="MERCHANT" approverRole={tx.approverRole} depositType={tx.depositType} secureDelivery={tx.secureDelivery} />} />
           {tx.adminUtr && <SlipRow k="UTR Number" v={tx.adminUtr} copy={tx.adminUtr} />}
           {/* Card — the payment gateway link the Admin submitted. The member pays through it, so
               the operator needs to hand it over: Copy Link puts it on the clipboard, Share Link
@@ -2482,7 +2482,7 @@ export const ApprovalsPage: React.FC<{ user: User; kind?: 'DEPOSIT' | 'WITHDRAWA
                     <td style={{ padding: '11px 14px', color: T.textMuted }}>{memberLabel(t.memberId, t.member) || '—'}</td>
                     <td style={{ padding: '11px 14px' }}>{typeLabel(t.type)}</td>
                     <td style={{ padding: '11px 14px', fontWeight: 800, color: T.textMain, whiteSpace: 'nowrap' }}>{fmt(t.amount)}</td>
-                    <td style={{ padding: '11px 14px' }}><Badge status={t.status} type={t.type} approverRole={t.approverRole} depositType={t.depositType} /></td>
+                    <td style={{ padding: '11px 14px' }}><Badge status={t.status} type={t.type} approverRole={t.approverRole} depositType={t.depositType} secureDelivery={t.secureDelivery} /></td>
                     <td style={{ padding: '11px 14px', color: T.textMuted, whiteSpace: 'nowrap' }}>{formatIstParts(t.date, t.time)}</td>
                     <td style={{ padding: '11px 14px' }}><Btn size="sm" onClick={() => setActive(t)}>Review</Btn></td>
                   </tr>
@@ -2549,7 +2549,7 @@ export const CancelRequestPage: React.FC<{ user: User }> = () => {
                     <td style={{ padding:'11px 14px' }}>{typeLabel(t.type)}</td>
                     <td style={{ padding:'11px 14px',fontWeight:800 }}>{fmt(t.amount)}</td>
                     <td style={{ padding:'11px 14px',color:T.textMain,fontWeight:600 }}>{memberLabel(t.memberId, t.member)}</td>
-                    <td style={{ padding:'11px 14px' }}><Badge status={t.status} type={t.type} viewerRole="MERCHANT" approverRole={t.approverRole} depositType={t.depositType}/></td>
+                    <td style={{ padding:'11px 14px' }}><Badge status={t.status} type={t.type} viewerRole="MERCHANT" approverRole={t.approverRole} depositType={t.depositType} secureDelivery={t.secureDelivery}/></td>
                     <td style={{ padding:'11px 14px' }}>
                       <Btn size="sm" variant="danger" disabled={busy===t.id} onClick={()=>setTarget(t)}>{busy===t.id?'Cancelling...':'⊘ Cancel'}</Btn>
                     </td>

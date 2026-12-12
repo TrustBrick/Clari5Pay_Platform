@@ -42,7 +42,24 @@ from app.models.models import (
 )
 from app.services import automation_mode
 
-PNG = "data:image/png;base64," + base64.b64encode(b"player-screenshot-bytes").decode()
+
+
+def real_image(fmt: str = "PNG", size=(24, 24), color=(30, 120, 200)) -> bytes:
+    """A genuine, fully decodable image — the player's proof must now pass a real decoder."""
+    import io
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", size, color).save(buf, format=fmt)
+    return buf.getvalue()
+
+
+def data_url(raw: bytes, mime: str) -> str:
+    return f"data:{mime};base64," + base64.b64encode(raw).decode()
+
+
+PNG = data_url(real_image("PNG"), "image/png")
+JPEG = data_url(real_image("JPEG"), "image/jpeg")
+WEBP = data_url(real_image("WEBP"), "image/webp")
 UTR = "UTR998877665544"
 BASE = "https://pay.test"
 CHROME = {"user-agent": "Mozilla/5.0 Chrome"}
@@ -126,6 +143,9 @@ async def env(tmp_path, monkeypatch):
                 highest_credit=500000.0, highest_debit=50000.0,
                 bank_daily_credit_limit=500000.0, bank_daily_debit_limit=50000.0,
                 cdm_daily_limit=500000.0, **fields))
+        # Every receiving account has an active UPI ID: a UPI deposit's link is refused without one.
+        db.add_all([AdminUpi(label="recv1", upi_id=UPI_ID, account_ref="ACC1", status="ACTIVE"),
+                    AdminUpi(label="recv2", upi_id="southgate.recv@axisbank", account_ref="ACC2", status="ACTIVE")])
         await db.commit()
 
     clients: list[httpx.AsyncClient] = []
@@ -430,9 +450,6 @@ async def test_06_card_flow_is_unchanged(env, method):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("explicit", [True, False])
 async def test_07_player_sees_account_and_upi_only_after_activation(env, explicit):
-    async with env.Session() as db:
-        db.add(AdminUpi(label="recv", upi_id=UPI_ID, account_ref="ACC1", status="ACTIVE"))
-        await db.commit()
     req = await _create(env, "UPI")
     r = await _assign(env, req, "ACC1", **({"adminUpiId": UPI_ID} if explicit else {}))
     assert r.status_code == 200, r.text
@@ -447,10 +464,10 @@ async def test_07_player_sees_account_and_upi_only_after_activation(env, explici
     r = await req.player.post("/api/secure-payments/details", json={"token": req.token})
     assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
     d = r.json()
-    a = ACCOUNTS["ACC1"]
-    assert (d["accountNumber"], d["ifsc"], d["bankName"], d["accountName"]) == (
-        a["account_number"], a["ifsc_code"], a["bank_name"], a["account_name"])
+    # A UPI deposit's player sees the UPI ID and payee only — never the bank account fields.
     assert d["upiId"] == UPI_ID and d["amount"] == 5000.0 and d["paymentMethod"] == "UPI"
+    assert d["accountName"] == ACCOUNTS["ACC1"]["account_name"]
+    assert not {"accountNumber", "ifsc", "bankName", "branch"} & set(d), d
 
 
 # ═══ 8. The merchant receives the link ═══════════════════════════════════════════════════════════

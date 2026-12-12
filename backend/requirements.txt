@@ -14,3 +14,4 @@ redis==5.0.2
 anthropic==0.20.0
 python-dotenv==1.0.1
 httpx==0.27.0
+pillow>=11.3.0,<13   # trusted image decoder: player payment-proof content validation

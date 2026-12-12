@@ -29,6 +29,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Optional
 
+from fastapi import HTTPException
+from starlette.concurrency import run_in_threadpool
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -36,6 +38,7 @@ from app.core import merchant_device as mdev
 from app.core import proofs as proofs_mod
 from app.core import secure_links as sl
 from app.core import storage
+from app.core.uploads import validate_proof_content
 from app.core.config import settings
 from app.core.revocation import is_jti_revoked
 from app.core.security import decode_token, token_jti, token_version_matches
@@ -309,10 +312,19 @@ async def prepare(
         "accountRef": account.reference_number,
         "upiId": _clean(upi),
     }
-    if not ((snapshot["accountNumber"] and snapshot["ifsc"]) or snapshot["upiId"]):
+    # The link must carry something the player can actually pay to, for THIS deposit's method. A UPI
+    # deposit without a usable UPI ID would otherwise reach the player as an empty page (the bank
+    # fields are never substituted), so no link is generated and the Admin is told why.
+    if (tx.deposit_type or "").upper() in UPI_METHODS:
+        if not _valid_upi(snapshot["upiId"]):
+            raise SecureLinkError(
+                409, "no_upi_id",
+                "A UPI payment link cannot be generated: the selected receiving account has no "
+                "active UPI ID. Add one in UPI Management, or choose another account.")
+    elif not (snapshot["accountNumber"] and snapshot["ifsc"]):
         raise SecureLinkError(
             409, "account_incomplete",
-            "The selected account has neither an account number with IFSC nor a UPI ID.")
+            "The selected account has no account number with IFSC for a bank-transfer deposit.")
     raw = sl.new_token()
     sealed = sl.encrypt_token(raw)
     if sealed == raw or sl.decrypt_token(sealed) != raw:
@@ -626,6 +638,54 @@ async def activate(
 
 
 # ── Release bank details ─────────────────────────────────────────────────────────────────────────
+# ── What a player may be shown, decided ONLY by the deposit's own payment method ─────────────────
+UPI_METHODS = ("UPI",)
+BANK_METHODS = ("IMPS", "NEFT", "RTGS", "BANK")
+
+
+_UPI_RE = re.compile(r"^[A-Za-z0-9._-]{2,256}@[A-Za-z][A-Za-z0-9.-]{1,63}$")
+
+
+def _valid_upi(value: Optional[str]) -> bool:
+    """A usable UPI ID looks like ``handle@psp`` — not blank, no spaces."""
+    return bool(value and _UPI_RE.match(value.strip()))
+
+
+def player_details(tx: Transaction, session: SecurePaymentSession) -> dict:
+    """The player-facing payment instructions, whitelisted per payment method.
+
+    The method comes from the ORIGINAL deposit row (``tx.deposit_type``) — never from the request,
+    the token or anything the player's browser can alter. The fields are assembled here, on the
+    server, so a field that does not belong to the method is not merely hidden: it is never in the
+    response at all.
+
+    * UPI                      → UPI ID (+ payee name). No bank name / account number / IFSC / branch.
+    * IMPS / NEFT / RTGS / BANK → account name, bank, account number, IFSC, branch. No UPI ID.
+    * anything else            → reference, amount and method only; nothing to pay to is released.
+
+    The internal account reference, account type and any merchant-side data are never included.
+    """
+    snap = json.loads(session.account_snapshot or "{}")
+    method = (tx.deposit_type or "").upper()
+    out = {
+        "ref": tx.ref,
+        "playerReference": session.player_reference,
+        "amount": session.amount,
+        "paymentMethod": tx.deposit_type,
+        "expiresAt": _iso(session.expires_at),
+        "csrfToken": session.csrf_secret,
+    }
+    if method in UPI_METHODS:
+        out["upiId"] = snap.get("upiId")
+        out["accountName"] = snap.get("accountName")
+    elif method in BANK_METHODS:
+        out.update(
+            accountName=snap.get("accountName"), bankName=snap.get("bankName"),
+            accountNumber=snap.get("accountNumber"), ifsc=snap.get("ifsc"),
+            branch=snap.get("branch"),
+        )
+    return out
+
 async def release_details(
     db: AsyncSession, *, raw_token: str, device_cookie: Optional[str],
     ip: Optional[str] = None, user_agent: Optional[str] = None, now: Optional[datetime] = None,
@@ -650,22 +710,7 @@ async def release_details(
         raise SecureLinkError(403, "not_activated", "Open the payment page before viewing details.")
     await log_access(db, session, EV_BANK, opening_number=session.opening_count,
                      ip=ip, user_agent=user_agent)
-    snap = json.loads(session.account_snapshot or "{}")
-    return {
-        "ref": tx.ref,
-        "playerReference": session.player_reference,
-        "amount": session.amount,
-        "paymentMethod": tx.deposit_type,
-        "upiId": snap.get("upiId"),
-        "expiresAt": _iso(session.expires_at),
-        "bankName": snap.get("bankName"),
-        "accountName": snap.get("accountName"),
-        "accountNumber": snap.get("accountNumber"),
-        "ifsc": snap.get("ifsc"),
-        "branch": snap.get("branch"),
-        "accountType": snap.get("accountType"),
-        "csrfToken": session.csrf_secret,
-    }
+    return player_details(tx, session)
 
 
 # ── Submit proof ─────────────────────────────────────────────────────────────────────────────────
@@ -705,6 +750,19 @@ async def submit_proof(
             "Enter the UTR / reference number from your payment (6 to 64 letters or digits).")
     # Reuse the platform's validated, private-S3 proof pipeline (MIME/size/content validated;
     # uploaded to the private bucket when STORAGE_BACKEND=s3, else kept inline as today).
+    if not [p for p in proof_values if p]:
+        raise SecureLinkError(400, "bad_request", "A payment screenshot is required.")
+    # CONTENT check BEFORE anything is stored or any status changes: every file must decode with a
+    # trusted image decoder as the format it claims (or be a well-formed PDF). A fake, corrupted,
+    # truncated or unsupported file is refused here, so it never reaches storage or the Admin and
+    # the deposit stays awaiting payment. Decoding is CPU-bound, so it runs off the event loop.
+    for p in proof_values:
+        if not p:
+            continue
+        try:
+            await run_in_threadpool(validate_proof_content, p)
+        except HTTPException as exc:
+            raise SecureLinkError(400, "bad_proof", str(exc.detail))
     stored = proofs_mod.clean_proofs(proof_values, None, field="secure_proofs")
     if not stored:
         raise SecureLinkError(400, "bad_request", "A payment screenshot is required.")

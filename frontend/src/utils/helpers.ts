@@ -1082,7 +1082,7 @@ export const CHART_DATA = [
 // ── Secure Payment Link status, shown beside the ordinary deposit status ───────────────────────
 const SECURE_STATUS: Record<string, { label: string; color: string; bg: string }> = {
   ACTIVE:          { label: 'Link Active',       color: '#1565c0', bg: '#e3f2fd' },
-  PROOF_SUBMITTED: { label: 'Payment Submitted', color: '#8a5300', bg: '#fff4e0' },
+  PROOF_SUBMITTED: { label: 'Link Submitted', color: '#8a5300', bg: '#fff4e0' },
   EXPIRED:         { label: 'Link Expired',      color: '#5f6b7a', bg: '#eef0f3' },
   REVOKED:         { label: 'Link Revoked',      color: '#b71c1c', bg: '#fdecea' },
   COMPLETED:       { label: 'Paid',              color: '#1b5e20', bg: '#e8f5e9' },

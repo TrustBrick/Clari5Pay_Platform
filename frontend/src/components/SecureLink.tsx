@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { T } from '../utils/theme';
 import { Btn, CopyButton, Input } from './UI';
 import { Icon } from './Icon';
-import { formatDateTime, secureStatusInfo, shownSecureStatus } from '../utils/helpers';
+import { fmt, formatDateTime, secureStatusInfo, shownSecureStatus } from '../utils/helpers';
 import type { SecureLinkRecord } from '../services/api';
 import type { Transaction } from '../types';
 
@@ -105,6 +105,10 @@ export const AdminSecureLinkPanel: React.FC<{
         )}
         {s && (
           <>
+            {s.ref && <Line k="Deposit Reference" v={s.ref} />}
+            {s.merchantName && <Line k="Merchant" v={s.merchantName} />}
+            <Line k="Deposit Amount" v={fmt(s.amount)} />
+            {s.paymentMethod && <Line k="Payment Method" v={s.paymentMethod} />}
             {s.accountRef && (
               <Line k="Receiving Account" v={[s.accountRef, bank.bankName, bank.accountName,
                 bank.accountNumber, bank.ifsc, bank.upiId].filter(Boolean).join(' · ')} />
@@ -112,7 +116,9 @@ export const AdminSecureLinkPanel: React.FC<{
             <Line k="Openings" v={`${s.openingCount} of ${s.maxOpenings}`} />
             {s.expiresAt && <Line k="Expires" v={formatDateTime(s.expiresAt)} />}
             {s.revokedAt && <Line k="Revoked" v={[formatDateTime(s.revokedAt), s.revokedBy, s.revokeReason].filter(Boolean).join(' · ')} />}
-            {s.proofSubmittedAt && <Line k="Proof Submitted" v={formatDateTime(s.proofSubmittedAt)} />}
+            {s.proofSubmittedAt && <Line k="Submitted At" v={formatDateTime(s.proofSubmittedAt)} />}
+            {record.status === 'PROOF_SUBMITTED' && <Line k="Verification" v="Pending verification" />}
+            {s.verifiedAt && <Line k="Decision" v={[formatDateTime(s.verifiedAt), s.verifiedBy, s.verifyRemark].filter(Boolean).join(' · ')} />}
           </>
         )}
         {record.link && <div style={{ marginTop: 10 }}><SecureLinkActions link={record.link} /></div>}

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { T } from '../utils/theme';
 import { Logo, Card, Btn, Input, CopyButton, LoadingScreen } from '../components/UI';
 import { Icon } from '../components/Icon';
@@ -23,6 +23,52 @@ const MAX_PROOF_BYTES = 5 * 1024 * 1024;
 const PROOF_ACCEPT = 'image/png,image/jpeg,image/webp,application/pdf';
 // The same shape the server accepts.
 const UTR_RE = /^[A-Za-z0-9][A-Za-z0-9/-]{5,63}$/;
+
+// FastAPI/Caddy/axios can all return `detail` as something other than a string (a validation error
+// is a LIST OF OBJECTS). Rendering one as a React child throws and, with no boundary, unmounts the
+// whole tree — the blank page a player saw on Android. Every server/network message goes through
+// here so only a plain sentence can ever reach the DOM.
+const safeMessage = (e: any, fallback: string): string => {
+  const status = e?.response?.status;
+  const d = e?.response?.data?.detail;
+  if (typeof d === 'string' && d.trim()) return d;
+  if (status === 413) return 'The screenshot is too large. Choose a smaller image (under 5 MB) and try again.';
+  if (status === 429) return 'Too many attempts. Please wait a moment and try again.';
+  if (status >= 500) return 'Clari5Pay is busy right now. Your payment was not lost — please try again in a moment.';
+  if (e?.code === 'ECONNABORTED') return 'The upload took too long. Check your connection and try again.';
+  if (!e?.response) return 'Network problem — check your connection and try again.';
+  return fallback;
+};
+
+// Android pickers sometimes hand back a file with an empty MIME type; fall back to the extension.
+const mimeOf = (f: File): string => {
+  if (f.type) return f.type.toLowerCase();
+  const ext = f.name.split('.').pop()?.toLowerCase();
+  return ({ jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', pdf: 'application/pdf' } as Record<string, string>)[ext || ''] || '';
+};
+
+// Phone-camera photos are routinely 4–12 MB. Shrink an image to at most 2000 px / JPEG 0.85 so it
+// fits the 5 MB limit and uploads quickly on mobile data. Any failure returns the original file.
+const shrinkImage = async (f: File): Promise<File> => {
+  try {
+    if (!/^image\/(jpeg|png|webp)$/.test(mimeOf(f)) || f.size < 1.5 * 1024 * 1024) return f;
+    const url = URL.createObjectURL(f);
+    const img = await new Promise<HTMLImageElement>((res, rej) => {
+      const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = url;
+    });
+    URL.revokeObjectURL(url);
+    const scale = Math.min(1, 2000 / Math.max(img.naturalWidth, img.naturalHeight));
+    const c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(img.naturalWidth * scale));
+    c.height = Math.max(1, Math.round(img.naturalHeight * scale));
+    const ctx = c.getContext('2d');
+    if (!ctx) return f;
+    ctx.drawImage(img, 0, 0, c.width, c.height);
+    const blob: Blob | null = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.85));
+    if (!blob || blob.size >= f.size) return f;
+    return new File([blob], f.name.replace(/\.\w+$/, '') + '.jpg', { type: 'image/jpeg' });
+  } catch { return f; }
+};
 
 const fileToDataUrl = (file: File): Promise<string> =>
   new Promise((resolve, reject) => {
@@ -75,6 +121,7 @@ const PaymentSession: React.FC<{ token: string }> = ({ token }) => {
   const [proofName, setProofName] = useState('');
   const [fileErr, setFileErr] = useState('');
   const [submitErr, setSubmitErr] = useState('');
+  const inFlight = useRef(false);
 
   const fail = (title: string, message: string) => { setError({ title, message }); setPhase('error'); };
 
@@ -100,7 +147,7 @@ const PaymentSession: React.FC<{ token: string }> = ({ token }) => {
       setPhase('ready');
     } catch (e: any) {
       const code = e?.response?.status;
-      const detail = e?.response?.data?.detail;
+      const detail = typeof e?.response?.data?.detail === 'string' ? e.response.data.detail : undefined;
       if (code === 429) fail('Opening limit reached', detail || 'This link has reached its maximum number of openings.');
       else if (code === 403) fail('Opened on another device', detail || 'This link was opened on another device and can only be continued there.');
       else if (code === 404) fail('Invalid link', 'This payment link is invalid.');
@@ -112,37 +159,61 @@ const PaymentSession: React.FC<{ token: string }> = ({ token }) => {
 
   const pickFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     setFileErr('');
-    const f = e.target.files?.[0];
+    const input = e.target;
+    let f = input.files?.[0];
     if (!f) return;
-    if (f.size > MAX_PROOF_BYTES) { setFileErr('File is too large. Maximum size is 5 MB.'); return; }
-    if (!/^image\/(png|jpe?g|webp)$|^application\/pdf$/.test(f.type)) {
-      setFileErr('Allowed: JPG, JPEG, PNG, WEBP, PDF.'); return;
+    try {
+      const type = mimeOf(f);
+      if (!/^image\/(png|jpe?g|webp)$|^application\/pdf$/.test(type)) {
+        setProof(''); setProofName(''); setFileErr('Allowed: JPG, JPEG, PNG, WEBP, PDF.'); return;
+      }
+      f = await shrinkImage(f);
+      if (f.size > MAX_PROOF_BYTES) { setProof(''); setProofName(''); setFileErr('File is too large. Maximum size is 5 MB.'); return; }
+      const dataUrl = await fileToDataUrl(f);
+      // Some Android pickers produce "data:application/octet-stream;base64,…" for a typed file.
+      const fixed = dataUrl.startsWith('data:application/octet-stream') || dataUrl.startsWith('data:;')
+        ? dataUrl.replace(/^data:[^;,]*/, `data:${mimeOf(f) || 'image/jpeg'}`) : dataUrl;
+      setProof(fixed);
+      setProofName(f.name);
+    } catch {
+      setProof(''); setProofName('');
+      setFileErr('Could not read that file. Please choose it again or pick a different one.');
+    } finally {
+      input.value = '';   // choosing the same file again must still fire onChange
     }
-    setProof(await fileToDataUrl(f));
-    setProofName(f.name);
   };
 
   const submit = async () => {
+    if (inFlight.current) return;                       // a double tap must not send twice
     setSubmitErr('');
     if (!utr.trim()) { setSubmitErr('Enter the UTR / reference number from your payment.'); return; }
     if (!UTR_RE.test(utr.trim())) { setSubmitErr('A UTR is 6 to 64 letters, digits, "/" or "-", with no spaces.'); return; }
     if (!proof) { setSubmitErr('Attach a screenshot of your payment.'); return; }
     if (!details?.csrfToken) { setSubmitErr('Please reload the page and try again.'); return; }
+    inFlight.current = true;
     setPhase('submitting');
     try {
       await securePaymentsPublicAPI.submitProof(token, details.csrfToken, utr.trim(), [proof]);
       setPhase('done');
     } catch (e: any) {
-      setSubmitErr(e?.response?.data?.detail || 'Could not submit. Please try again.');
-      setPhase('ready');
+      // 409 means the first attempt already reached the server (e.g. a retry after a dropped
+      // response): the submission exists, so show success rather than inviting a second one.
+      if (e?.response?.status === 409 && /already been submitted/i.test(String(e?.response?.data?.detail || ''))) {
+        setPhase('done');
+      } else {
+        setSubmitErr(safeMessage(e, 'Could not submit. Please try again.'));
+        setPhase('ready');
+      }
+    } finally {
+      inFlight.current = false;
     }
   };
 
   if (phase === 'loading') return <Shell><LoadingScreen label="Preparing your secure payment page…" /></Shell>;
   if (phase === 'error') return <Shell><Notice icon="⚠️" title={error.title} message={error.message} /></Shell>;
   if (phase === 'done') return (
-    <Shell><Notice icon="✅" tone="ok" title="Payment submitted"
-      message="Thank you. Your payment details are with Clari5Pay for verification. You can close this page." /></Shell>
+    <Shell><Notice icon="✅" tone="ok" title="Payment submitted successfully"
+      message="Payment submitted successfully. Your payment is awaiting verification. You can close this page." /></Shell>
   );
 
   return (
@@ -172,7 +243,7 @@ const PaymentSession: React.FC<{ token: string }> = ({ token }) => {
 
         {details && (
           <ol style={{ color: T.textMuted, fontSize: 12.5, lineHeight: 1.7, margin: '0 0 16px', paddingLeft: 18, listStyle: 'decimal' }}>
-            <li>Send exactly {fmt(details.amount)}{details.upiId ? ' to the UPI ID or bank account above' : ' to the bank account above'}.</li>
+            <li>Send exactly {fmt(details.amount)}{details.upiId ? ' to the UPI ID above' : ' to the bank account above'}.</li>
             <li>Copy the UTR / transaction reference shown by your bank or UPI app.</li>
             <li>Enter it below with a screenshot of the successful payment.</li>
             {details.expiresAt && <li>Finish before {formatDateTime(details.expiresAt)}; the link expires then.</li>}
@@ -202,6 +273,23 @@ const PaymentSession: React.FC<{ token: string }> = ({ token }) => {
   );
 };
 
+// A render error anywhere below must never leave the player on a blank white page.
+class PageBoundary extends React.Component<{ children: React.ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  componentDidCatch(err: unknown) { console.error('payment page error', err); }
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <Shell>
+        <Notice icon="⚠️" title="Something went wrong"
+          message="This page could not be displayed. Please reload it. If you have already submitted your payment, you do not need to submit it again." />
+        <div style={{ marginTop: 14 }}><Btn onClick={() => window.location.reload()} style={{ width: '100%' }}>Reload page</Btn></div>
+      </Shell>
+    );
+  }
+}
+
 // Opening a different link in the same tab changes only the fragment, which does not reload the
 // page, so the session is remounted for the new token.
 const PlayerPaymentPage: React.FC = () => {
@@ -211,7 +299,7 @@ const PlayerPaymentPage: React.FC = () => {
     window.addEventListener('hashchange', onChange);
     return () => window.removeEventListener('hashchange', onChange);
   }, []);
-  return <PaymentSession key={token} token={token} />;
+  return <PageBoundary key={token}><PaymentSession token={token} /></PageBoundary>;
 };
 
 export default PlayerPaymentPage;

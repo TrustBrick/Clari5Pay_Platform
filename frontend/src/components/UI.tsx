@@ -71,7 +71,7 @@ const INFLIGHT_STATUSES = new Set(['PENDING','ADMIN_APPROVED','NO_ELIGIBLE_ACCOU
 // "Link Requested / Link Submitted / …" over the same shared statuses (see statusLabel). Omitting
 // it keeps the badge exactly as it renders today. The review/approved rungs name the actual
 // approver's role, which `displayStatus` resolves from `approverRole` just below.
-export const Badge: React.FC<{ status: TxStatus; type?: string; viewerRole?: string; approverRole?: string | null; depositType?: string | null }> = ({ status, type, viewerRole, approverRole, depositType }) => {
+export const Badge: React.FC<{ status: TxStatus; type?: string; viewerRole?: string; approverRole?: string | null; depositType?: string | null; secureDelivery?: boolean }> = ({ status, type, viewerRole, approverRole, depositType, secureDelivery }) => {
   // The colour, the pulse and the label all follow the status this viewer is shown, so a
   // withdrawal the Merchant Portal renders as "Pending" also carries the Pending styling. A request
   // sent to a specific approver reads as that person's role (see displayStatus).
@@ -81,7 +81,8 @@ export const Badge: React.FC<{ status: TxStatus; type?: string; viewerRole?: str
     <span style={{ display:'inline-flex',alignItems:'center',gap:4,padding:'3px 10px',borderRadius:20,fontSize:11,fontWeight:600,color:s.color,background:s.bg,whiteSpace:'nowrap' }}>
       <span className={INFLIGHT_STATUSES.has(shown) ? 'c5-dot-pulse' : undefined}
         style={{ width:6,height:6,borderRadius:'50%',background:s.color,display:'inline-block' }}/>
-      {statusLabel(shown, type, viewerRole, depositType, approverRole)}
+      {secureDelivery && shown === 'SLIP_SUBMITTED' && !!type && type.startsWith('DEPOSIT')
+        ? 'Link Submitted' : statusLabel(shown, type, viewerRole, depositType, approverRole)}
     </span>
   );
 };
